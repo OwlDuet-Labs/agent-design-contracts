@@ -14,6 +14,7 @@ We are building `adc-typed-harness` — a deterministic, programmatic Python exe
 | `adc-harness-manager-004` | `contracts/harness/adc-harness-manager-004.md` | proposed | Frontend Actor: HarnessManager + bridge tool + contract mutation/triage (Actor–Compiler split) |
 | `adc-harness-dispatcher-005` | `contracts/harness/adc-harness-dispatcher-005.md` | proposed | CQRS dispatcher: Analyst / HarnessManager-routine / HarnessManager-novel + runtime adapters + hook subversion |
 | `adc-harness-block-index-006` | `contracts/harness/adc-harness-block-index-006.md` | proposed | Queryable block index: `lookup_block` slice retrieval for `MorphismEvaluator`, `rebuild_block_index`, `IndexLookupResult` Coproduct |
+| `adc-harness-tracing-007` | `contracts/harness/adc-harness-tracing-007.md` | proposed | Benchmark-grade JSONL tracing: `TraceEvent` Coproduct (9 variants), `Tracer`/`NullTracer`, `replay`, `summarize` → bench-compatible row |
 
 ## Execution Phases
 
@@ -129,13 +130,32 @@ Foundational efficiency layer; lands before ULL because every worker invocation 
 - **Validation gate:** `pytest tests/block_index/`
 - **Precondition:** Phase 7.6 green; `MorphismEvaluator` exists and the dispatcher's `list_adc_contracts` is wired (the index extends discovery to the worker tier).
 
-### Phase 8 — Cherry-Pick ULL (deferred)
+### Phase 8 — Tracing (Benchmark-Grade Observability)
+- **Contract sections:** `adc-harness-tracing-007.md`
+  - `[DataModel: TraceEvent]` `<adc-harness-tracing-dm-01>` — 9-variant Coproduct
+  - `[DataModel: LLMUsage]` `<adc-harness-tracing-dm-02>` — token + cost accounting
+  - `[DataModel: ModelCostRate]` `<adc-harness-tracing-dm-03>` + default rate table
+  - `[DataModel: TraceSummary]` `<adc-harness-tracing-dm-04>` — bench-compatible row
+  - `[Tool: Tracer]` `<adc-harness-tracing-tool-01>` — synchronous JSONL writer + `NullTracer`
+  - `[Tool: TraceReplay]` `<adc-harness-tracing-tool-02>` — `replay` + `RunTimeline`
+  - `[Tool: trace_summary]` `<adc-harness-tracing-tool-03>` — `summarize`
+  - `[Algorithm: TurnTimingInstrumentation]` `<adc-harness-tracing-algo-01>` — wires `Tracer` into `MorphismEvaluator`
+  - `[Algorithm: RuntimeInstrumentation]` `<adc-harness-tracing-algo-02>` — wires `Tracer` into `HarnessRuntime` (`RollbackPerformed`)
+  - `[Algorithm: TokenAccounting]` `<adc-harness-tracing-algo-03>` — extends `LLMResponse` with `usage`
+  - `[Constraint: Trace is Additive Observability]` `<adc-harness-tracing-cons-01>` — degrade not raise
+  - `[Constraint: Synchronous Tracing Only]` `<adc-harness-tracing-cons-02>` — no async/threads
+  - `[Constraint: Trace Linear with Workspace]` `<adc-harness-tracing-cons-03>` — `.adc/trace/` wiped by rollback
+  - `[Constraint: Bottom-Truncated Event Payloads]` `<adc-harness-tracing-cons-04>` — 2000-char free-text cap
+- **Validation gate:** `pytest tests/tracing/`
+- **Precondition:** Phase 7 green; `MorphismEvaluator` and `HarnessRuntime` exist and accept additive constructor arguments without breaking existing callers (default `NullTracer`).
+
+### Phase 9 — Cherry-Pick ULL (deferred)
 - **Contract:** `adc-library-loader-003.md` (frontmatter `status: deferred`)
-- **Precondition:** Phases 1–7 complete and green end-to-end on a non-trivial sample contract.
+- **Precondition:** Phases 1–7 complete and green end-to-end on a non-trivial sample contract; Phase 8 tracing wired so ULL's `MarkerVerifier` can replace the v1 ripgrep-based `adc_implements_marker_count` in `[Tool: trace_summary] <adc-harness-tracing-tool-03>` for the 99.2% token reduction.
 - **Scope:** Port `src/adc/library_loader/*` from PR #8 into `src/adc_harness/library_loader/` (note the namespace move). Wire `LibraryVerifier` as a tool dispatchable by `MorphismEvaluator` through the Sandbox.
 - **Validation gate:** `pytest tests/library_loader/`
 
-### Phase 9 — Cherry-Pick PR #8 Prompt Insights (not a contract)
+### Phase 10 — Cherry-Pick PR #8 Prompt Insights (not a contract)
 A punch-list to fold into existing role markdown files in `roles/`. No new contracts; these are role-prompt edits.
 
 - **Auditor model selection:** Update `roles/auditor.md` to specify Sonnet (not Haiku) for compliance audits — Haiku undermatches the task complexity and produces the 0%-compliance regressions seen in PR #8.
@@ -149,4 +169,4 @@ A punch-list to fold into existing role markdown files in `roles/`. No new contr
 - **Not porting `sequential_workflow.py`.** The typed harness (`runtime.py` + `worker.py`) supersedes it. Do not copy this file forward under any name.
 - **Not porting `.qmd` Quarto files.** The codebase is plain `.md` after commit `6bd78c3`. Any `.qmd` content from PR #8 is converted to `.md` (or dropped) on cherry-pick.
 - **Not introducing event hooks, asyncio, or background daemons.** See `[Constraint: No Event Hooks]` `<adc-harness-core-constraint-01>`.
-- **Not implementing ULL before the harness is validated.** Phase 8 is gated on Phase 7 passing.
+- **Not implementing ULL before the harness is validated.** Phase 9 is gated on Phases 1–8 passing.
