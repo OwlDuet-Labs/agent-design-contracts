@@ -15,6 +15,7 @@ We are building `adc-typed-harness` — a deterministic, programmatic Python exe
 | `adc-harness-dispatcher-005` | `contracts/harness/adc-harness-dispatcher-005.md` | proposed | CQRS dispatcher: Analyst / HarnessManager-routine / HarnessManager-novel + runtime adapters + hook subversion |
 | `adc-harness-block-index-006` | `contracts/harness/adc-harness-block-index-006.md` | proposed | Queryable block index: `lookup_block` slice retrieval for `MorphismEvaluator`, `rebuild_block_index`, `IndexLookupResult` Coproduct |
 | `adc-harness-tracing-007` | `contracts/harness/adc-harness-tracing-007.md` | proposed | Benchmark-grade JSONL tracing: `TraceEvent` Coproduct (9 variants), `Tracer`/`NullTracer`, `replay`, `summarize` → bench-compatible row |
+| `adc-harness-budget-008` | `contracts/harness/adc-harness-budget-008.md` | proposed | Out-of-process cost / wall-clock kill-switch: `BudgetCap`, `BudgetReport`, `BudgetWatcher` (threaded JSONL tailer), `guarded_invoke` |
 
 ## Execution Phases
 
@@ -151,6 +152,7 @@ Foundational efficiency layer; lands before ULL because every worker invocation 
 
 ### Phase 8.1 — Smoke Test (no LLM)
 Wire-validation before any live calls. Implements `BudgetWatcher` (`src/adc_harness/budget/`) — tails the Phase 8 JSONL trace in a thread, sums `LLMUsage.cost_usd`, signals SIGTERM on cap breach. Adds `tests/e2e/test_smoke.py` driving a 2-step contract through the full Actor→Compiler→Worker→Verifier→Tracer stack with a `_ScriptedClient` returning canned responses. Zero API calls.
+- **Contract sections:** `adc-harness-budget-008.md` — `[DataModel: BudgetCap]` `<adc-harness-budget-dm-01>`, `[DataModel: BudgetReport]` `<adc-harness-budget-dm-02>`, `[Tool: BudgetWatcher]` `<adc-harness-budget-tool-01>`, `[Tool: guarded_invoke]` `<adc-harness-budget-tool-02>`, `[Algorithm: TraceTailing]` `<adc-harness-budget-algo-01>`, plus `<adc-harness-budget-cons-01..04>` (out-of-process / bounded-thread / SIGTERM-SIGKILL / fail-closed).
 - **Validation gate:** `pytest tests/e2e/test_smoke.py tests/budget/`
 - **Cost ceiling:** $0 (no LLM)
 
@@ -181,23 +183,20 @@ Full head-to-head: `adc-harness` vs `adc-sequential` across all 48 tasks. Gated 
 - **Precondition:** Phase 8.5 green AND user approval
 
 ### Phase 9 — Cherry-Pick ULL (deferred)
-- **Contract:** `adc-library-loader-003.md` (frontmatter `status: deferred`)
-- **Precondition:** Phases 1–8 complete and green end-to-end on a non-trivial sample contract; Phase 8 tracing wired so ULL's `MarkerVerifier` can replace the v1 ripgrep-based `adc_implements_marker_count` in `[Tool: trace_summary] <adc-harness-tracing-tool-03>` for the 99.2% token reduction.
-- **Scope:** Port `src/adc/library_loader/*` from PR #8 into `src/adc_harness/library_loader/` (note the namespace move). Wire `LibraryVerifier` as a tool dispatchable by `MorphismEvaluator` through the Sandbox.
+- **Contract:** `adc-library-loader-003.md` (`status: deferred`).
+- **Precondition:** Phases 1–8 green end-to-end on a non-trivial sample; Phase 8 tracing wired so ULL's `MarkerVerifier` can replace the v1 ripgrep `adc_implements_marker_count` in `[Tool: trace_summary] <adc-harness-tracing-tool-03>` (99.2% token reduction).
+- **Scope:** Port `src/adc/library_loader/*` from PR #8 into `src/adc_harness/library_loader/` (namespace move); wire `LibraryVerifier` as a Sandbox-dispatchable `MorphismEvaluator` tool.
 - **Validation gate:** `pytest tests/library_loader/`
 
 ### Phase 10 — Cherry-Pick PR #8 Prompt Insights (not a contract)
-A punch-list to fold into existing role markdown files in `roles/`. No new contracts; these are role-prompt edits.
-
-- **Auditor model selection:** Update `roles/auditor.md` to specify Sonnet (not Haiku) for compliance audits — Haiku undermatches the task complexity and produces the 0%-compliance regressions seen in PR #8.
-- **Auditor file discovery via Parity globs:** Add to `roles/auditor.md` an instruction to discover implementation files by globbing the paths listed under `**File:** \`...\`` and `**Implementation Scope:** \`...\`` lines in each contract's Parity sections.
-- **JSON extraction from markdown-wrapped responses:** Add a small utility note in `roles/code_generator.md` and `roles/auditor.md` describing how to unwrap fenced-JSON returned from LLMs (strip ```` ```json ```` fences before `json.loads`).
-- **Refactorer role:** Port the refactorer role definition from PR #8 into `roles/refactorer.md` (or merge into `roles/refiner.md` if behavior overlaps — decide at port time).
+Punch-list of role-prompt edits in `roles/`; no new contracts.
+- **Auditor model + Parity-glob discovery:** `roles/auditor.md` — specify Sonnet (Haiku undermatches; produced PR #8's 0%-compliance regressions); add globbing of `**File:**` / `**Implementation Scope:**` paths in Parity sections.
+- **JSON unwrap utility:** `roles/code_generator.md` and `roles/auditor.md` — strip ```` ```json ```` fences before `json.loads`.
+- **Refactorer role:** Port from PR #8 into `roles/refactorer.md` (or merge into `roles/refiner.md`).
 
 ## What We Are NOT Doing
-
-- **Not merging PR #8 as-is.** It conflicts and bundles features we are explicitly replacing.
-- **Not porting `sequential_workflow.py`.** The typed harness (`runtime.py` + `worker.py`) supersedes it. Do not copy this file forward under any name.
-- **Not porting `.qmd` Quarto files.** The codebase is plain `.md` after commit `6bd78c3`. Any `.qmd` content from PR #8 is converted to `.md` (or dropped) on cherry-pick.
-- **Not introducing event hooks, asyncio, or background daemons.** See `[Constraint: No Event Hooks]` `<adc-harness-core-constraint-01>`.
-- **Not implementing ULL before the harness is validated.** Phase 9 is gated on Phases 1–8 passing.
+- **Not merging PR #8 as-is** — conflicts; bundles features being replaced.
+- **Not porting `sequential_workflow.py`** — typed harness supersedes it; do not copy forward.
+- **Not porting `.qmd` Quarto files** — plain `.md` only after commit `6bd78c3`.
+- **Not introducing event hooks, asyncio, or background daemons** in the harness (`<adc-harness-core-constraint-01>`); BudgetWatcher is parent-process only (`<adc-harness-budget-cons-01>`).
+- **Not implementing ULL before harness validated** — Phase 9 gated on Phases 1–8.
