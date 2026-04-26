@@ -41,6 +41,17 @@ DEFAULT_VARIANT_REGISTRY: dict[str, tuple[str, ...]] = {
         "Escalation",
         "CompilerPanic",
     ),
+    "TraceEvent": (
+        "BlockStarted",
+        "BlockEnded",
+        "TurnStarted",
+        "TurnEnded",
+        "ToolCalled",
+        "ToolReturned",
+        "ThrashingDetected",
+        "RollbackPerformed",
+        "LLMUsage",
+    ),
 }
 
 

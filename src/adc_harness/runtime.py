@@ -4,15 +4,22 @@ Implements:
 - ADC-IMPLEMENTS: adc-harness-runtime-agent-02     (HarnessRuntime)
 - ADC-IMPLEMENTS: adc-harness-runtime-datamodel-02 (RuntimeReport)
 - ADC-IMPLEMENTS: adc-harness-runtime-tool-02      (Runtime CLI Entry / cli_main)
+- ADC-IMPLEMENTS: adc-harness-tracing-algo-02      (RuntimeInstrumentation)
 
 Walks the ``ADCContract.sequence`` as a synchronous DAG. For each block:
 snapshot, evaluate, dispatch the Coproduct via ``match/case``. Honors
 ``[Constraint: Linear Workspace]`` by rolling back on every non-success.
+
+Tracing is additive: ``HarnessRuntime`` accepts an optional ``tracer``
+constructor argument (defaulting to ``NullTracer``) and emits a
+``RollbackPerformed`` event after each successful rollback. Existing
+constructions without ``tracer`` continue to work unchanged.
 """
 from __future__ import annotations
 
 import argparse
 import dataclasses
+import datetime
 import json
 import os
 import sys
@@ -28,6 +35,7 @@ from .domain import (
 )
 from .sandbox import SandboxedEnvironment
 from .state import WorkspaceCorruptedError, WorkspaceManager
+from .tracing import NullTracer, RollbackPerformed
 from .verifier import CumulativeVerifier
 from .worker import MorphismEvaluator
 
@@ -48,12 +56,16 @@ class RuntimeReport:
 
 
 # ADC-IMPLEMENTS: adc-harness-runtime-agent-02
+# ADC-IMPLEMENTS: adc-harness-tracing-algo-02
 class HarnessRuntime:
     """Top-level orchestrator.
 
     Owns the ``WorkspaceManager`` and ``CumulativeVerifier`` for the duration
     of one contract execution. Never proceeds past a ``TypeMismatch`` without
     first rolling back; never proceeds past an ``Escalation`` at all.
+
+    Optional ``tracer`` (Phase 8) emits ``RollbackPerformed`` events after
+    each rollback. Defaults to ``NullTracer`` for backwards-compatibility.
     """
 
     def __init__(
@@ -61,31 +73,41 @@ class HarnessRuntime:
         worker: MorphismEvaluator,
         workspace: WorkspaceManager,
         verifier: CumulativeVerifier,
+        tracer=None,  # noqa: ANN001 — Tracer | NullTracer
     ) -> None:
         self.worker = worker
         self.workspace = workspace
         self.verifier = verifier
+        self.tracer = tracer if tracer is not None else NullTracer()
 
     def run(self, contract: ADCContract) -> RuntimeReport:
         results: list[ComputationResult] = []
         last_success_sha: str = ""
-        for block in contract.sequence:
+        for step_index, block in enumerate(contract.sequence):
+            # Keep the worker's step_index in sync if the worker exposes it
+            # (Phase 8 wiring; older workers may not). Best-effort.
+            if hasattr(self.worker, "step_index"):
+                self.worker.step_index = step_index
             snapshot_sha = self.workspace.snapshot()
             result = self.worker.evaluate_morphism(block, contract)
             match result:
                 case ProofSuccess(git_sha=sha, step_id=_sid):
                     results.append(result)
                     last_success_sha = sha
-                case TypeMismatch(step_id=_sid):
+                case TypeMismatch(step_id=sid):
+                    pre_rollback_sha = self._best_effort_snapshot()
                     self._rollback_or_propagate(snapshot_sha)
+                    self._emit_rollback(sid, pre_rollback_sha, snapshot_sha)
                     results.append(result)
                     return RuntimeReport(
                         status="halted_on_mismatch",
                         results=tuple(results),
                         final_sha=last_success_sha,
                     )
-                case Escalation(step_id=_sid):
+                case Escalation(step_id=sid):
+                    pre_rollback_sha = self._best_effort_snapshot()
                     self._rollback_or_propagate(snapshot_sha)
+                    self._emit_rollback(sid, pre_rollback_sha, snapshot_sha)
                     results.append(result)
                     return RuntimeReport(
                         status="escalated",
@@ -104,6 +126,29 @@ class HarnessRuntime:
             # Do not swallow: the orchestrator's caller (cli_main) catches and
             # exits via the panic path — non-canonical exit code → CompilerPanic.
             raise
+
+    def _best_effort_snapshot(self) -> str:
+        """Capture the current HEAD SHA without raising; returns ``""`` on failure.
+
+        Used to populate ``RollbackPerformed.from_sha``. The trace event is
+        additive observability — a failure to read the dirty SHA must not
+        prevent the rollback or fail the run.
+        """
+        try:
+            return self.workspace.snapshot()
+        except Exception:  # noqa: BLE001 — additive observability
+            return ""
+
+    def _emit_rollback(self, block_id: str, from_sha: str, to_sha: str) -> None:
+        """Emit a RollbackPerformed event; tracer failures degrade silently."""
+        self.tracer.emit(
+            RollbackPerformed(
+                block_id=block_id,
+                from_sha=from_sha,
+                to_sha=to_sha,
+                wallclock_iso=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            )
+        )
 
 
 # ---------------------------------------------------------------------------
