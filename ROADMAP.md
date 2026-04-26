@@ -149,9 +149,40 @@ Foundational efficiency layer; lands before ULL because every worker invocation 
 - **Validation gate:** `pytest tests/tracing/`
 - **Precondition:** Phase 7 green; `MorphismEvaluator` and `HarnessRuntime` exist and accept additive constructor arguments without breaking existing callers (default `NullTracer`).
 
+### Phase 8.1 — Smoke Test (no LLM)
+Wire-validation before any live calls. Implements `BudgetWatcher` (`src/adc_harness/budget/`) — tails the Phase 8 JSONL trace in a thread, sums `LLMUsage.cost_usd`, signals SIGTERM on cap breach. Adds `tests/e2e/test_smoke.py` driving a 2-step contract through the full Actor→Compiler→Worker→Verifier→Tracer stack with a `_ScriptedClient` returning canned responses. Zero API calls.
+- **Validation gate:** `pytest tests/e2e/test_smoke.py tests/budget/`
+- **Cost ceiling:** $0 (no LLM)
+
+### Phase 8.2 — Single Live Task ($2 cap)
+First real-API run. Translate `adc-task-001-rest-api` from `../iterate-bench/swe_bench_adc/tasks/adc_tasks.jsonl` into an ADCContract YAML, run via `python -m adc_harness.runtime` wrapped in `BudgetWatcher` with `max_cost_usd=2.00`, `max_wall_seconds=300`. Use `$ANTHROPIC_ITERATE_BENCH_API_KEY`. Capture full TraceSummary; verify watcher fires correctly on simulated overrun (test mode).
+- **Validation gate:** task completes ProofSuccess OR watcher cleanly aborts under cap; final cost recorded
+- **Cost ceiling:** $2 (hard cap), $0.50 (expected)
+
+### Phase 8.3 — Three Monitored Live Tasks ($10 cap)
+Sequential execution of 3 simple tasks with `[y/n]` interactive gate between each. Compare per-task cost / duration / token use against the `sequential_workflow.py` baseline if previously recorded in `evaluations/`.
+- **Validation gate:** all 3 complete; cost variance documented
+- **Cost ceiling:** $10 (hard cap across all 3), $3 (expected)
+
+### Phase 8.4 — iterate-bench Adapter
+Implements `/Volumes/X10/owl/adc/iterate-bench/swe_bench_adc/adapters/adc_harness_adapter.py` matching the existing `claude_code_adapter.py` interface; wraps the harness with the BudgetWatcher; emits `EvaluationResult` rows. Unit tests use `_ScriptedClient` (no API calls).
+- **Validation gate:** `pytest swe_bench_adc/tests/test_adc_harness_adapter.py`
+- **Cost ceiling:** $0 (no LLM in unit tests)
+
+### Phase 8.5 — Eight-Task Simple Sweep ($20 cap)
+`runners/run_comprehensive_evaluation.py --method adc-harness --tasks simple-only` against the 8 simple tasks. Per-task budget enforced. Per-task `[y/n]` gate disabled (autopilot) but a session-wide budget kill-switch is enabled.
+- **Validation gate:** ≥6 of 8 complete with ProofSuccess; per-task cost ≤ $3; total ≤ $20
+- **Cost ceiling:** $20 (hard session cap), $10 (expected)
+
+### Phase 8.6 — Full 48-Task Comparison Sweep ($100 cap)
+Full head-to-head: `adc-harness` vs `adc-sequential` across all 48 tasks. Gated on Phase 8.5 demonstrating cost stability AND explicit user approval before execution.
+- **Validation gate:** comparison report with cost / success-rate / token-efficiency deltas
+- **Cost ceiling:** $100 (hard session cap), $50 (expected)
+- **Precondition:** Phase 8.5 green AND user approval
+
 ### Phase 9 — Cherry-Pick ULL (deferred)
 - **Contract:** `adc-library-loader-003.md` (frontmatter `status: deferred`)
-- **Precondition:** Phases 1–7 complete and green end-to-end on a non-trivial sample contract; Phase 8 tracing wired so ULL's `MarkerVerifier` can replace the v1 ripgrep-based `adc_implements_marker_count` in `[Tool: trace_summary] <adc-harness-tracing-tool-03>` for the 99.2% token reduction.
+- **Precondition:** Phases 1–8 complete and green end-to-end on a non-trivial sample contract; Phase 8 tracing wired so ULL's `MarkerVerifier` can replace the v1 ripgrep-based `adc_implements_marker_count` in `[Tool: trace_summary] <adc-harness-tracing-tool-03>` for the 99.2% token reduction.
 - **Scope:** Port `src/adc/library_loader/*` from PR #8 into `src/adc_harness/library_loader/` (note the namespace move). Wire `LibraryVerifier` as a tool dispatchable by `MorphismEvaluator` through the Sandbox.
 - **Validation gate:** `pytest tests/library_loader/`
 
