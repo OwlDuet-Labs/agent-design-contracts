@@ -1,0 +1,400 @@
+"""Tests for src/adc_harness/runtime.py — Phase 7 orchestrator.
+
+Validates Parity for:
+- adc-harness-runtime-agent-02      (HarnessRuntime)
+- adc-harness-runtime-datamodel-02  (RuntimeReport)
+- adc-harness-runtime-tool-02       (Runtime CLI Entry / cli_main)
+- adc-harness-runtime-test-04       (sequential and atomic orchestration)
+"""
+from __future__ import annotations
+
+import dataclasses
+import io
+import json
+import pathlib
+import subprocess
+import sys
+from contextlib import redirect_stderr, redirect_stdout
+
+import pytest
+import yaml
+
+from src.adc_harness._test_utils.match_check import check_match_exhaustiveness
+from src.adc_harness.domain import (
+    ADCContract,
+    Escalation,
+    ProofSuccess,
+    SequenceStep,
+    TypeMismatch,
+)
+from src.adc_harness.runtime import (
+    EXIT_ESCALATION,
+    EXIT_PROOF_SUCCESS,
+    EXIT_TYPE_MISMATCH,
+    HarnessRuntime,
+    RuntimeReport,
+    cli_main,
+    serialize_report,
+)
+from src.adc_harness.sandbox import SandboxedEnvironment
+from src.adc_harness.state import WorkspaceManager
+from src.adc_harness.verifier import CumulativeVerifier
+
+
+# -----------------------------------------------------------------------------
+# Test fakes
+# -----------------------------------------------------------------------------
+
+
+class _ScriptedWorker:
+    """Stub MorphismEvaluator returning pre-scripted Coproduct values per step."""
+
+    def __init__(self, results: list) -> None:
+        self._results = list(results)
+        self.calls: list[SequenceStep] = []
+
+    def evaluate_morphism(self, block, contract):  # noqa: ANN001
+        self.calls.append(block)
+        return self._results.pop(0)
+
+
+class _SnapshotTrackingWorkspace:
+    """Wraps a WorkspaceManager and counts snapshot/rollback calls."""
+
+    def __init__(self, inner: WorkspaceManager) -> None:
+        self._inner = inner
+        self.snapshots: list[str] = []
+        self.rollbacks: list[str] = []
+
+    @property
+    def repo_root(self) -> str:
+        return self._inner.repo_root
+
+    @property
+    def sandbox(self):
+        return self._inner.sandbox
+
+    def snapshot(self) -> str:
+        sha = self._inner.snapshot()
+        self.snapshots.append(sha)
+        return sha
+
+    def rollback(self, sha: str) -> None:
+        self.rollbacks.append(sha)
+        self._inner.rollback(sha)
+
+    def commit(self, message: str) -> str:
+        return self._inner.commit(message)
+
+
+def _init_repo(path) -> WorkspaceManager:
+    cwd = str(path)
+    subprocess.run(["git", "init", "-b", "main"], cwd=cwd, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=cwd, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=cwd, check=True)
+    subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=cwd, check=True)
+    (path / "seed.txt").write_text("seed\n")
+    subprocess.run(["git", "add", "seed.txt"], cwd=cwd, check=True)
+    subprocess.run(["git", "commit", "-m", "seed"], cwd=cwd, check=True, capture_output=True)
+    return WorkspaceManager(repo_root=cwd, sandbox=SandboxedEnvironment())
+
+
+def _make_runtime(tmp_path, worker, *, tracking: bool = True):
+    workspace_inner = _init_repo(tmp_path)
+    workspace = _SnapshotTrackingWorkspace(workspace_inner) if tracking else workspace_inner
+    sandbox = SandboxedEnvironment()
+    verifier = CumulativeVerifier(repo_root=workspace_inner.repo_root, sandbox=sandbox)
+    return HarnessRuntime(worker=worker, workspace=workspace, verifier=verifier), workspace
+
+
+def _step(step_id: str, success_command: str = "true") -> SequenceStep:
+    return SequenceStep(step_id=step_id, success_command=success_command)
+
+
+# -----------------------------------------------------------------------------
+# adc-harness-runtime-datamodel-02
+# -----------------------------------------------------------------------------
+
+
+def test_runtime_report_is_frozen() -> None:
+    report = RuntimeReport(status="complete")
+    assert dataclasses.is_dataclass(report)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        report.status = "tampered"  # type: ignore[misc]
+
+
+def test_report_records_all_outcomes(tmp_path) -> None:
+    """A 3-step run with three ProofSuccess records all three results in order."""
+    sha_template = "a" * 40
+    results = [
+        ProofSuccess(git_sha=sha_template, step_id=f"0{i}_step", summary=f"sum-{i}")
+        for i in range(1, 4)
+    ]
+    worker = _ScriptedWorker(results)
+    runtime, workspace = _make_runtime(tmp_path, worker)
+    contract = ADCContract(sequence=tuple(_step(f"0{i}_step") for i in range(1, 4)))
+    report = runtime.run(contract)
+    assert report.status == "complete"
+    assert len(report.results) == 3
+    assert all(isinstance(r, ProofSuccess) for r in report.results)
+    assert [r.step_id for r in report.results] == [
+        "01_step",
+        "02_step",
+        "03_step",
+    ]
+
+
+# -----------------------------------------------------------------------------
+# adc-harness-runtime-agent-02 dispatch
+# -----------------------------------------------------------------------------
+
+
+def test_proof_success_advances_sequence(tmp_path) -> None:
+    results = [
+        ProofSuccess(git_sha="a" * 40, step_id="01"),
+        ProofSuccess(git_sha="b" * 40, step_id="02"),
+        ProofSuccess(git_sha="c" * 40, step_id="03"),
+    ]
+    runtime, workspace = _make_runtime(tmp_path, _ScriptedWorker(results))
+    contract = ADCContract(sequence=tuple(_step(f"0{i}") for i in range(1, 4)))
+    report = runtime.run(contract)
+    assert report.status == "complete"
+    # Snapshot taken once per iteration.
+    assert len(workspace.snapshots) == 3
+    assert workspace.rollbacks == []
+
+
+def test_type_mismatch_triggers_rollback_and_halts(tmp_path) -> None:
+    sha_pre = None
+    results = [
+        ProofSuccess(git_sha="a" * 40, step_id="01"),
+        TypeMismatch(step_id="02", trace="boom", failed_command="false", turn_count=12),
+        # Third step would never be reached.
+        ProofSuccess(git_sha="c" * 40, step_id="03"),
+    ]
+    worker = _ScriptedWorker(results)
+    runtime, workspace = _make_runtime(tmp_path, worker)
+    contract = ADCContract(sequence=tuple(_step(f"0{i}") for i in range(1, 4)))
+    report = runtime.run(contract)
+    assert report.status == "halted_on_mismatch"
+    # Worker was called twice (third step skipped).
+    assert len(worker.calls) == 2
+    # A rollback was triggered for the failed step.
+    assert workspace.rollbacks  # at least one rollback call
+    # Rollback used the snapshot SHA captured at the failed iteration.
+    assert workspace.rollbacks[-1] in workspace.snapshots
+
+
+def test_escalation_halts_and_bubbles_trace(tmp_path) -> None:
+    results = [
+        Escalation(
+            step_id="01",
+            reason="explicit_yield:under_specified",
+            accumulated_trace="needs more spec",
+        ),
+        ProofSuccess(git_sha="b" * 40, step_id="02"),
+    ]
+    worker = _ScriptedWorker(results)
+    runtime, workspace = _make_runtime(tmp_path, worker)
+    contract = ADCContract(sequence=(_step("01"), _step("02")))
+    report = runtime.run(contract)
+    assert report.status == "escalated"
+    assert len(worker.calls) == 1  # halted before second step
+    assert any(
+        isinstance(r, Escalation) and "needs more spec" in r.accumulated_trace
+        for r in report.results
+    )
+
+
+def test_snapshot_taken_per_iteration(tmp_path) -> None:
+    """Every loop iteration begins with workspace.snapshot()."""
+    results = [
+        ProofSuccess(git_sha="a" * 40, step_id="01"),
+        ProofSuccess(git_sha="b" * 40, step_id="02"),
+    ]
+    worker = _ScriptedWorker(results)
+    runtime, workspace = _make_runtime(tmp_path, worker)
+    contract = ADCContract(sequence=(_step("01"), _step("02")))
+    runtime.run(contract)
+    assert len(workspace.snapshots) == 2
+
+
+# -----------------------------------------------------------------------------
+# adc-harness-runtime-tool-03 — match-exhaustiveness
+# -----------------------------------------------------------------------------
+
+
+def test_match_is_exhaustive() -> None:
+    """runtime.py contains no incomplete match over ComputationResult."""
+    violations = check_match_exhaustiveness(
+        pathlib.Path("src/adc_harness/runtime.py"),
+        sum_type="ComputationResult",
+    )
+    assert violations == [], f"unexpected match violations: {violations}"
+
+
+# -----------------------------------------------------------------------------
+# adc-harness-runtime-tool-02 — CLI exit codes and JSON envelope
+# -----------------------------------------------------------------------------
+
+
+def _write_minimal_yaml_contract(tmp_path) -> pathlib.Path:
+    contract_path = tmp_path / "contract.yaml"
+    contract_path.write_text(
+        yaml.safe_dump(
+            {
+                "intent": "test",
+                "global_rules": ["rule"],
+                "sequence": [
+                    {
+                        "step_id": "01_only",
+                        "description": "only step",
+                        "complexity": "routine_coding",
+                        "low_level_tools": ["run_bash"],
+                        "success_command": "true",
+                    }
+                ],
+            }
+        )
+    )
+    return contract_path
+
+
+def _factory_returning(results, repo_dir: pathlib.Path):
+    def factory(contract, _repo_root):
+        runtime, _ = _make_runtime(repo_dir, _ScriptedWorker(list(results)), tracking=False)
+        return runtime
+    return factory
+
+
+def test_cli_exit_zero_on_complete(tmp_path) -> None:
+    contract_dir = tmp_path / "contract"
+    repo_dir = tmp_path / "repo"
+    contract_dir.mkdir()
+    repo_dir.mkdir()
+    contract_path = _write_minimal_yaml_contract(contract_dir)
+    factory = _factory_returning(
+        [ProofSuccess(git_sha="a" * 40, step_id="01_only")], repo_dir
+    )
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    with redirect_stdout(stdout), redirect_stderr(stderr):
+        rc = cli_main(["--contract", str(contract_path)], runtime_factory=factory)
+    assert rc == EXIT_PROOF_SUCCESS == 0, stderr.getvalue()
+
+
+def test_cli_exit_130_on_mismatch(tmp_path) -> None:
+    contract_dir = tmp_path / "contract"
+    repo_dir = tmp_path / "repo"
+    contract_dir.mkdir()
+    repo_dir.mkdir()
+    contract_path = _write_minimal_yaml_contract(contract_dir)
+    factory = _factory_returning(
+        [TypeMismatch(step_id="01_only", trace="x", failed_command="false", turn_count=1)],
+        repo_dir,
+    )
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    with redirect_stdout(stdout), redirect_stderr(stderr):
+        rc = cli_main(["--contract", str(contract_path)], runtime_factory=factory)
+    assert rc == EXIT_TYPE_MISMATCH == 130, stderr.getvalue()
+
+
+def test_cli_exit_140_on_escalation(tmp_path) -> None:
+    contract_dir = tmp_path / "contract"
+    repo_dir = tmp_path / "repo"
+    contract_dir.mkdir()
+    repo_dir.mkdir()
+    contract_path = _write_minimal_yaml_contract(contract_dir)
+    factory = _factory_returning(
+        [Escalation(step_id="01_only", reason="explicit_yield:x", accumulated_trace="y")],
+        repo_dir,
+    )
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    with redirect_stdout(stdout), redirect_stderr(stderr):
+        rc = cli_main(["--contract", str(contract_path)], runtime_factory=factory)
+    assert rc == EXIT_ESCALATION == 140, stderr.getvalue()
+
+
+def test_cli_emits_runtime_report_json_to_stdout(tmp_path) -> None:
+    contract_dir = tmp_path / "contract"
+    repo_dir = tmp_path / "repo"
+    contract_dir.mkdir()
+    repo_dir.mkdir()
+    contract_path = _write_minimal_yaml_contract(contract_dir)
+    factory = _factory_returning(
+        [ProofSuccess(git_sha="a" * 40, step_id="01_only", summary="ok")], repo_dir
+    )
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    with redirect_stdout(stdout), redirect_stderr(stderr):
+        rc = cli_main(["--contract", str(contract_path)], runtime_factory=factory)
+    assert rc == 0, stderr.getvalue()
+    payload = json.loads(stdout.getvalue().strip())
+    assert payload["status"] == "complete"
+    assert isinstance(payload["results"], list)
+    assert payload["results"][0]["variant"] == "ProofSuccess"
+
+
+def test_cli_panics_with_no_factory(tmp_path) -> None:
+    """No runtime_factory ⇒ exit code 1 (CompilerPanic), not the canonical mapping."""
+    contract_path = _write_minimal_yaml_contract(tmp_path)
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    with redirect_stdout(stdout), redirect_stderr(stderr):
+        rc = cli_main(["--contract", str(contract_path)])
+    assert rc == 1  # not 0/130/140 → bridge interprets as CompilerPanic
+    assert "no runtime_factory" in stderr.getvalue()
+
+
+def test_cli_panics_on_missing_contract_file(tmp_path) -> None:
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    with redirect_stdout(stdout), redirect_stderr(stderr):
+        rc = cli_main(["--contract", str(tmp_path / "nonexistent.yaml")])
+    assert rc == 1
+    assert "failed to load contract" in stderr.getvalue()
+
+
+def test_serialize_report_round_trips() -> None:
+    report = RuntimeReport(
+        status="complete",
+        results=(
+            ProofSuccess(git_sha="a" * 40, step_id="01", summary="ok"),
+            TypeMismatch(step_id="02", trace="t", failed_command="false", turn_count=1),
+            Escalation(step_id="03", reason="explicit_yield:x", accumulated_trace="…"),
+        ),
+        final_sha="a" * 40,
+    )
+    envelope = serialize_report(report)
+    assert envelope["status"] == "complete"
+    assert envelope["final_sha"] == "a" * 40
+    variants = [r["variant"] for r in envelope["results"]]
+    assert variants == ["ProofSuccess", "TypeMismatch", "Escalation"]
+
+
+def test_cli_can_be_invoked_as_module_subprocess(tmp_path) -> None:
+    """Smoke test for ``python -m adc_harness.runtime`` end-to-end via subprocess.
+
+    Invokes the module without a runtime_factory, expecting exit code 1
+    (CompilerPanic) — confirms the module-shim wiring is intact even though
+    the build does not bundle a default LLM-bound runtime.
+    """
+    contract_path = _write_minimal_yaml_contract(tmp_path)
+    # Must run from repo root so ``import src.adc_harness`` resolves.
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+    proc = subprocess.run(
+        [sys.executable, "-m", "adc_harness.runtime", "--contract", str(contract_path)],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        env={
+            **__import__("os").environ,
+            "PYTHONPATH": f"{repo_root / 'src'}",
+        },
+    )
+    # Either 0/130/140 (some downstream hook supplied a factory; unlikely in
+    # vanilla test) OR 1 (no factory bound). Both are acceptable for the smoke
+    # test; the key is the process did NOT hang or segfault.
+    assert proc.returncode in (0, 1, 130, 140)

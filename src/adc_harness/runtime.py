@@ -1,0 +1,233 @@
+"""Top-level harness orchestrator.
+
+Implements:
+- ADC-IMPLEMENTS: adc-harness-runtime-agent-02     (HarnessRuntime)
+- ADC-IMPLEMENTS: adc-harness-runtime-datamodel-02 (RuntimeReport)
+- ADC-IMPLEMENTS: adc-harness-runtime-tool-02      (Runtime CLI Entry / cli_main)
+
+Walks the ``ADCContract.sequence`` as a synchronous DAG. For each block:
+snapshot, evaluate, dispatch the Coproduct via ``match/case``. Honors
+``[Constraint: Linear Workspace]`` by rolling back on every non-success.
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import os
+import sys
+from dataclasses import dataclass
+
+from .domain import (
+    ADCContract,
+    ComputationResult,
+    Escalation,
+    ProofSuccess,
+    SequenceStep,
+    TypeMismatch,
+)
+from .sandbox import SandboxedEnvironment
+from .state import WorkspaceCorruptedError, WorkspaceManager
+from .verifier import CumulativeVerifier
+from .worker import MorphismEvaluator
+
+
+EXIT_PROOF_SUCCESS: int = 0
+EXIT_TYPE_MISMATCH: int = 130
+EXIT_ESCALATION: int = 140
+
+
+# ADC-IMPLEMENTS: adc-harness-runtime-datamodel-02
+@dataclass(frozen=True, slots=True)
+class RuntimeReport:
+    """Final output of ``HarnessRuntime.run``."""
+
+    status: str = ""
+    results: tuple[ComputationResult, ...] = ()
+    final_sha: str = ""
+
+
+# ADC-IMPLEMENTS: adc-harness-runtime-agent-02
+class HarnessRuntime:
+    """Top-level orchestrator.
+
+    Owns the ``WorkspaceManager`` and ``CumulativeVerifier`` for the duration
+    of one contract execution. Never proceeds past a ``TypeMismatch`` without
+    first rolling back; never proceeds past an ``Escalation`` at all.
+    """
+
+    def __init__(
+        self,
+        worker: MorphismEvaluator,
+        workspace: WorkspaceManager,
+        verifier: CumulativeVerifier,
+    ) -> None:
+        self.worker = worker
+        self.workspace = workspace
+        self.verifier = verifier
+
+    def run(self, contract: ADCContract) -> RuntimeReport:
+        results: list[ComputationResult] = []
+        last_success_sha: str = ""
+        for block in contract.sequence:
+            snapshot_sha = self.workspace.snapshot()
+            result = self.worker.evaluate_morphism(block, contract)
+            match result:
+                case ProofSuccess(git_sha=sha, step_id=_sid):
+                    results.append(result)
+                    last_success_sha = sha
+                case TypeMismatch(step_id=_sid):
+                    self._rollback_or_propagate(snapshot_sha)
+                    results.append(result)
+                    return RuntimeReport(
+                        status="halted_on_mismatch",
+                        results=tuple(results),
+                        final_sha=last_success_sha,
+                    )
+                case Escalation(step_id=_sid):
+                    self._rollback_or_propagate(snapshot_sha)
+                    results.append(result)
+                    return RuntimeReport(
+                        status="escalated",
+                        results=tuple(results),
+                        final_sha=last_success_sha,
+                    )
+        return RuntimeReport(
+            status="complete", results=tuple(results), final_sha=last_success_sha
+        )
+
+    def _rollback_or_propagate(self, sha: str) -> None:
+        """Best-effort rollback; corrupted workspace propagates as an exception."""
+        try:
+            self.workspace.rollback(sha)
+        except WorkspaceCorruptedError:
+            # Do not swallow: the orchestrator's caller (cli_main) catches and
+            # exits via the panic path — non-canonical exit code → CompilerPanic.
+            raise
+
+
+# ---------------------------------------------------------------------------
+# Runtime CLI Entry — adc-harness-runtime-tool-02
+# ---------------------------------------------------------------------------
+
+
+def _serialize_result(result: ComputationResult) -> dict:
+    """Map a Coproduct variant to a JSON-friendly dict for the runtime envelope."""
+    match result:
+        case ProofSuccess(git_sha=sha, step_id=sid, summary=summary):
+            return {
+                "variant": "ProofSuccess",
+                "git_sha": sha,
+                "step_id": sid,
+                "summary": summary,
+            }
+        case TypeMismatch(step_id=sid, trace=trace, failed_command=cmd, turn_count=tc):
+            return {
+                "variant": "TypeMismatch",
+                "step_id": sid,
+                "failed_command": cmd,
+                "trace": trace,
+                "turn_count": tc,
+            }
+        case Escalation(step_id=sid, reason=reason, accumulated_trace=trace):
+            return {
+                "variant": "Escalation",
+                "step_id": sid,
+                "reason": reason,
+                "accumulated_trace": trace,
+            }
+
+
+def serialize_report(report: RuntimeReport) -> dict:
+    """Render a RuntimeReport as the canonical JSON envelope."""
+    return {
+        "status": report.status,
+        "final_sha": report.final_sha,
+        "results": [_serialize_result(r) for r in report.results],
+    }
+
+
+def _exit_code_for_status(status: str) -> int:
+    if status == "complete":
+        return EXIT_PROOF_SUCCESS
+    if status == "halted_on_mismatch":
+        return EXIT_TYPE_MISMATCH
+    if status == "escalated":
+        return EXIT_ESCALATION
+    # Anything outside the canonical mapping is a panic; the bridge will
+    # surface as CompilerPanic. Use 1 as the conventional "generic error".
+    return 1
+
+
+RuntimeFactory = "Callable[[ADCContract, str], HarnessRuntime]"
+
+
+# ADC-IMPLEMENTS: adc-harness-runtime-tool-02
+def cli_main(
+    argv: list[str] | None = None,
+    runtime_factory=None,
+) -> int:
+    """Subprocess entry for ``python -m adc_harness.runtime``.
+
+    Stdin is closed by the bridge; this function does not read stdin. Stdout
+    receives a single JSON envelope (bottom-truncated to 8KB). Stderr is for
+    free-form diagnostics. Exit code is one of ``{0, 130, 140}`` under normal
+    operation. Anything else is a CompilerPanic from the manager's perspective.
+
+    The optional ``runtime_factory(contract, repo_root) -> HarnessRuntime``
+    seam exists so tests can inject a runtime backed by a fake LLM client. In
+    a production-wired build (Phase 8+ ULL or downstream integration), an
+    appropriate factory would supply a real router-bound runtime.
+    """
+    parser = argparse.ArgumentParser(prog="adc_harness.runtime")
+    parser.add_argument(
+        "--contract", required=True, help="Absolute path to an ADC harness YAML contract"
+    )
+    args = parser.parse_args(argv)
+    try:
+        contract = ADCContract.from_yaml(args.contract)
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"adc_harness.runtime: failed to load contract: {exc}\n")
+        return 1
+    if runtime_factory is None:
+        sys.stderr.write(
+            "adc_harness.runtime: no runtime_factory supplied; this build does "
+            "not bundle a default LLM-bound runtime. Inject a factory via the "
+            "test seam or wire a downstream router.\n"
+        )
+        return 1
+    try:
+        runtime = runtime_factory(contract, os.getcwd())
+        report = runtime.run(contract)
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"adc_harness.runtime: runtime panic: {exc}\n")
+        return 1
+    envelope = serialize_report(report)
+    payload = json.dumps(envelope, ensure_ascii=False)
+    if len(payload) > 8000:
+        dropped = len(payload) - 8000
+        payload = f"[…truncated {dropped} chars…]\n" + payload[-8000:]
+    sys.stdout.write(payload + "\n")
+    sys.stdout.flush()
+    return _exit_code_for_status(report.status)
+
+
+def run_with_runtime(runtime: HarnessRuntime, contract: ADCContract) -> RuntimeReport:
+    """Test-friendly entry that runs the supplied runtime against the contract."""
+    return runtime.run(contract)
+
+
+__all__ = [
+    "EXIT_ESCALATION",
+    "EXIT_PROOF_SUCCESS",
+    "EXIT_TYPE_MISMATCH",
+    "HarnessRuntime",
+    "RuntimeReport",
+    "cli_main",
+    "run_with_runtime",
+    "serialize_report",
+]
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(cli_main())
