@@ -26,12 +26,19 @@ Every ADC file MUST begin with a YAML front matter block.
 contract_id: module_name-unique-identifier-adc-001
 title: "Human-Readable Title of the Contract"
 author: "Author Name"
-status: "proposed" # proposed | active | deprecated | superseded
+status: "proposed" # proposed | deferred | active | deprecated | superseded
 version: 1.2
 created_date: "YYYY-MM-DD"
 last_updated: "YYYY-MM-DD"
 ---
 ```
+
+**Status enum semantics:**
+- `proposed` — design is drafted and under review; not yet approved for implementation.
+- `deferred` — design is approved but implementation is intentionally postponed pending a prerequisite contract.
+- `active` — design is approved and implementation is in progress or complete; the contract is the live source of truth.
+- `deprecated` — design is no longer authoritative but retained for historical reference.
+- `superseded` — design has been replaced by a newer contract; the replacement SHOULD be referenced via a `[Reference: ...]` block.
 
 ### Design Blocks
 

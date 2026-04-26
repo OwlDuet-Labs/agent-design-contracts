@@ -1,0 +1,90 @@
+# =====================================================================
+# AGENTIC DESIGN CONTRACT (ADC)
+# Target: adc-typed-harness 
+# Intent: Bootstrap a deterministic, purely programmatic Python harness
+#         that treats ADC Blocks as Types and LLM code as Proofs.
+# =====================================================================
+
+intent: >
+  Build the `adc-typed-harness`, a purely programmatic, deterministic Python execution engine.
+  It acts as an Algebraic Effect Handler, mapping untyped LLM generation to formal 
+  Type-Theoretic properties. It must manage Git state as Linear Types (atomic rollbacks), 
+  enforce Coproduct bounds on agent responses (Escalation vs Implementation), 
+  execute tests as Intersection Types (Cumulative Invariants), and provide a clean 
+  interface for an external Haskell `Typewriter` to eventually perform static semantic type inference.
+
+global_rules:
+  - "NO EVENT HOOKS: Pub/sub or background daemons are strictly forbidden. Orchestration is a synchronous DAG."
+  - "ALGEBRAIC DATA TYPES: Data structures must be explicitly typed Python 3.10+ Dataclasses modeling Sum/Product types."
+  - "COPRODUCTS ONLY: Execution results must strictly resolve to `ComputationResult = ProofSuccess | TypeMismatch | Escalation` handled via `match/case`."
+  - "LINEAR WORKSPACE: The Git workspace is a Linear Type wrapped in a State Monad. Failed evaluations MUST trigger an atomic `git reset --hard`."
+  - "PARANOID I/O: Wrap sub-processes to kill STDIN requests, truncate I/O to the bottom 2000 chars, and enforce 'Bottom-Anchoring' for prompt rules."
+
+sequence:
+  - step_id: "01_domain_adts_and_router"
+    description: >
+      Implement `src/adc_harness/domain.py` and `src/adc_harness/router.py`.
+      1. Define `ADCContract` and `SequenceStep` dataclasses.
+      2. Define the Coproduct `ComputationResult` using Python `typing.Union` for the three states:
+      `ProofSuccess` (contains git_sha), `TypeMismatch` (contains execution trace), and `Escalation` (contains reason).
+      3. Implement `DynamicModelRouter` mapping complexity strings ("planning", "complex_logic", "routine_coding") to respective LLM clients.
+    complexity: "routine_coding"
+    low_level_tools: ["read_file", "write_file", "run_bash"]
+    success_command: "python -c 'from src.adc_harness.domain import ComputationResult; print(\"ADTs Valid\")'"
+
+  - step_id: "02_paranoid_sandbox"
+    description: >
+      Implement `src/adc_harness/sandbox.py`. Create `SandboxedEnvironment`. Wrap standard `subprocess.run` 
+      in a pseudo-terminal (PTY) with strict timeouts to intercept hanging interactive `stdin` prompts. 
+      It must cleanly truncate stdout/stderr to the bottom 2000 characters to prevent Context Toxicity.
+    complexity: "complex_logic"
+    low_level_tools: ["read_file", "edit_hunk", "run_bash"]
+    success_command: "pytest tests/test_sandbox.py" 
+
+  - step_id: "03_state_monad"
+    description: >
+      Implement `src/adc_harness/state.py`. Create `WorkspaceManager` to treat the file system as a Linear Type. 
+      Implement `snapshot()` returning the current git SHA, and `rollback(sha)` executing `git reset --hard <sha>` 
+      and `git clean -fd`.
+    complexity: "routine_coding"
+    low_level_tools: ["read_file", "edit_hunk", "run_bash"]
+    success_command: "pytest tests/test_state.py"
+
+  - step_id: "04_entropy_and_backpressure"
+    description: >
+      Implement `src/adc_harness/circuit_breakers.py`. Create a trajectory entropy tracker `detect_thrashing`
+      (measure Levenshtein distance of error strings over the last 3 turns; return True if >85% similar). 
+      Define the JSON schema for the `yield_to_architect` tool to allow LLMs to explicitly return the `Escalation` coproduct.
+    complexity: "complex_logic"
+    low_level_tools: ["read_file", "edit_hunk", "run_bash"]
+    success_command: "pytest tests/test_breakers.py"
+
+  - step_id: "05_intersection_verifier"
+    description: >
+      Implement `src/adc_harness/verifier.py`. Create `CumulativeVerifier`. Maintain a ledger of completed invariants. 
+      When verifying a new step, execute its local success command AND iteratively run all previously completed commands 
+      (Intersection Types) to prevent cascading regressions.
+    complexity: "complex_logic"
+    low_level_tools: ["read_file", "edit_hunk", "run_bash"]
+    success_command: "pytest tests/test_verifier.py"
+
+  - step_id: "06_morphism_evaluator"
+    description: >
+      Implement `src/adc_harness/worker.py`. Create the `evaluate_morphism(block)` recurrent loop. Route to the LLM. 
+      Enforce "Bottom-Anchoring" by popping and appending `ADC global_rules` to the end of the context array on every loop. 
+      Execute tool calls via Sandbox. Detect thrashing on failure. Resolve the while loop strictly into a `ComputationResult`.
+    complexity: "complex_logic"
+    low_level_tools: ["read_file", "edit_hunk", "run_bash"]
+    success_command: "pytest tests/test_worker.py"
+
+  - step_id: "07_harness_orchestrator"
+    description: >
+      Implement `src/adc_harness/runtime.py`. Iterate sequentially over `ADCContract.sequence`. For each block: 
+      1. Snapshot state. 
+      2. Call `evaluate_morphism()`. 
+      3. Use Python 3.10 `match/case` on the returned `ComputationResult`. 
+      On `ProofSuccess`, update invariants. On `TypeMismatch`, trigger atomic `rollback()` and inject trace. 
+      On `Escalation`, halt execution entirely and bubble trace back up to the Tier-1 Architect.
+    complexity: "planning"
+    low_level_tools: ["read_file", "edit_hunk", "run_bash"]
+    success_command: "pytest tests/test_runtime.py"
