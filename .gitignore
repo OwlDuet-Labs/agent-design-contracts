@@ -135,6 +135,10 @@ contracts/*.bak
 claude_tmp/
 adc_files/refinement/
 
+# ADC harness block index (regenerable; part of the linear workspace)
+.adc/index/
+.adc/
+
 # Documentation build
 docs/_build/
 docs/.doctrees/

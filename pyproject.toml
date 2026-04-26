@@ -37,6 +37,7 @@ include-package-data = true
 
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["adc_cli*", "adc*", "adc_harness*"]
 
 [tool.setuptools.package-data]
 adc = ["roles/*.md", "schema/*.md", "claude/commands/*.md", "claude/agents/*.md", "templates/*"]

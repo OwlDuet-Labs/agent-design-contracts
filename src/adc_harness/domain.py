@@ -1,0 +1,149 @@
+"""Algebraic data types for the ADC Typed Harness.
+
+Implements:
+- ADC-IMPLEMENTS: adc-harness-core-datamodel-01  (ADCContract)
+- ADC-IMPLEMENTS: adc-harness-core-datamodel-02  (SequenceStep)
+- ADC-IMPLEMENTS: adc-harness-core-datamodel-03  (ProofSuccess)
+- ADC-IMPLEMENTS: adc-harness-core-datamodel-04  (TypeMismatch)
+- ADC-IMPLEMENTS: adc-harness-core-datamodel-05  (Escalation)
+- ADC-IMPLEMENTS: adc-harness-core-datamodel-06  (ComputationResult)
+
+All Sum-type members are ``frozen=True, slots=True`` per
+``[Constraint: Algebraic Data Types] <adc-harness-core-constraint-02>``. Defaults
+eliminate ``Optional`` per the functional-design notes in contract 001.
+"""
+from __future__ import annotations
+
+import pathlib
+from dataclasses import dataclass, field
+from typing import Any, Union
+
+
+# ADC-IMPLEMENTS: adc-harness-core-datamodel-02
+@dataclass(frozen=True, slots=True)
+class SequenceStep:
+    """A single ordered step in an ``ADCContract.sequence``.
+
+    Fields mirror ``[DataModel: SequenceStep] <adc-harness-core-datamodel-02>``.
+    """
+
+    step_id: str = ""
+    description: str = ""
+    complexity: str = ""
+    low_level_tools: tuple[str, ...] = ()
+    success_command: str = ""
+
+
+# ADC-IMPLEMENTS: adc-harness-core-datamodel-01
+@dataclass(frozen=True, slots=True)
+class ADCContract:
+    """The top-level harness input.
+
+    Mirrors ``[DataModel: ADCContract] <adc-harness-core-datamodel-01>``.
+    Tuple-of-strings for ``global_rules`` and tuple-of-steps for ``sequence``
+    keep the structure immutable.
+    """
+
+    intent: str = ""
+    global_rules: tuple[str, ...] = ()
+    sequence: tuple[SequenceStep, ...] = ()
+
+    @classmethod
+    def from_yaml(cls, path: str | pathlib.Path) -> "ADCContract":
+        """Load a harness YAML file and return a frozen ADCContract.
+
+        Mirrors the schema in ``docs/adc-harness.yaml``: top-level keys
+        ``intent`` (str), ``global_rules`` (list[str]), ``sequence``
+        (list[mapping]). Unknown keys are ignored. Missing keys default
+        to the dataclass identity values.
+        """
+        import yaml  # imported lazily so domain.py has no hard yaml dep at import time
+
+        text = pathlib.Path(path).read_text()
+        data = yaml.safe_load(text) or {}
+        if not isinstance(data, dict):
+            raise ValueError(f"ADCContract.from_yaml: top-level must be a mapping in {path}")
+        return cls.from_dict(data)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "ADCContract":
+        intent = str(data.get("intent", "") or "")
+        rules_raw = data.get("global_rules", []) or []
+        global_rules = tuple(str(r) for r in rules_raw)
+        sequence_raw = data.get("sequence", []) or []
+        steps: list[SequenceStep] = []
+        for item in sequence_raw:
+            if not isinstance(item, dict):
+                continue
+            tools_raw = item.get("low_level_tools", []) or []
+            steps.append(
+                SequenceStep(
+                    step_id=str(item.get("step_id", "") or ""),
+                    description=str(item.get("description", "") or ""),
+                    complexity=str(item.get("complexity", "") or ""),
+                    low_level_tools=tuple(str(t) for t in tools_raw),
+                    success_command=str(item.get("success_command", "") or ""),
+                )
+            )
+        return cls(intent=intent, global_rules=global_rules, sequence=tuple(steps))
+
+
+# ADC-IMPLEMENTS: adc-harness-core-datamodel-03
+@dataclass(frozen=True, slots=True)
+class ProofSuccess:
+    """Coproduct variant emitted on a passing morphism evaluation."""
+
+    git_sha: str = ""
+    step_id: str = ""
+    summary: str = ""
+
+
+# ADC-IMPLEMENTS: adc-harness-core-datamodel-04
+@dataclass(frozen=True, slots=True)
+class TypeMismatch:
+    """Coproduct variant emitted when a step's invariants fail."""
+
+    step_id: str = ""
+    trace: str = ""
+    failed_command: str = ""
+    turn_count: int = 0
+
+
+# ADC-IMPLEMENTS: adc-harness-core-datamodel-05
+@dataclass(frozen=True, slots=True)
+class Escalation:
+    """Coproduct variant emitted on explicit yield or thrashing detection."""
+
+    step_id: str = ""
+    reason: str = ""
+    accumulated_trace: str = ""
+
+
+# ADC-IMPLEMENTS: adc-harness-core-datamodel-06
+ComputationResult = Union[ProofSuccess, TypeMismatch, Escalation]
+"""The Coproduct (Sum type) bounding every evaluation result.
+
+Consumers MUST dispatch via ``match/case`` covering all three variants per
+``[Constraint: Coproducts Only] <adc-harness-core-constraint-03>``. A
+``case _:`` fallthrough that does not raise is forbidden and is statically
+checked by ``[Tool: MatchExhaustivenessChecker] <adc-harness-runtime-tool-03>``.
+"""
+
+
+COMPUTATION_RESULT_VARIANTS: tuple[str, ...] = (
+    "ProofSuccess",
+    "TypeMismatch",
+    "Escalation",
+)
+"""Stable variant-name tuple for static exhaustiveness checks."""
+
+
+__all__ = [
+    "ADCContract",
+    "SequenceStep",
+    "ProofSuccess",
+    "TypeMismatch",
+    "Escalation",
+    "ComputationResult",
+    "COMPUTATION_RESULT_VARIANTS",
+]
