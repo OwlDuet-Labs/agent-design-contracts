@@ -7,6 +7,7 @@ Validates Parity for:
 from __future__ import annotations
 
 from src.adc_harness.circuit_breakers import (
+    MINHASH_JACCARD_THRESHOLD,
     THRASHING_THRESHOLD,
     YIELD_TO_ARCHITECT_SCHEMA,
     detect_thrashing,
@@ -260,3 +261,143 @@ def test_thrashing_backwards_compat_when_turns_since_write_default() -> None:
     # that route bypasses the third signal entirely.
     assert detect_thrashing((err, err, err)) is True
     assert detect_thrashing((err, err, err), None) is True
+
+
+# -----------------------------------------------------------------------------
+# Phase 8.5.6 — MinHash content-divergence signal supersedes binary stagnation
+# adc-harness-runtime-algo-01
+# -----------------------------------------------------------------------------
+
+
+def test_minhash_threshold_is_documented() -> None:
+    """The MINHASH_JACCARD_THRESHOLD constant is exposed and equals 0.9."""
+    assert MINHASH_JACCARD_THRESHOLD == 0.9
+
+
+def test_thrashing_does_not_fire_when_minhash_jaccard_low() -> None:
+    """Phase 8.5.6: low Jaccard means Claude is producing different content → not thrashing.
+
+    Even when errors are similar AND turns_since_last_write >= 3, a Jaccard
+    below 0.9 in the last 2 turn-pairs means Claude IS producing meaningfully
+    different code each turn — productive iteration, not a fixed point. The
+    breaker MUST hold back.
+    """
+    err = "AssertionError: expected 5 got 4"
+    errors = (err, err, err)
+    # Low Jaccards → content is changing turn-over-turn.
+    jaccards = (0.3, 0.5)
+    # Hashes/turns_since_write are set such that the LEGACY three-signal
+    # path WOULD have fired — proving the new signal is what's blocking.
+    hashes = ("h", "h", "h")
+    assert (
+        detect_thrashing(
+            errors,
+            hashes,
+            turns_since_last_write=5,
+            recent_minhash_jaccards=jaccards,
+        )
+        is False
+    )
+
+
+def test_thrashing_fires_when_all_three_signals_align_with_minhash() -> None:
+    """Phase 8.5.6: errors similar + Jaccard >= 0.9 + turns_since_write >= 3 → fire.
+
+    The full four-arg path. All three signals coincide on a real fixed-point
+    degeneration: identical errors, content not changing, no recent writes.
+    """
+    err = "ImportError: cannot import name X"
+    errors = (err, err, err)
+    jaccards = (0.95, 1.0)  # both ≥ 0.9 → content stagnant
+    # Hashes do NOT need to be all-equal in this path — MinHash supersedes.
+    hashes = ("h-old", "h-mid", "h-new")
+    assert (
+        detect_thrashing(
+            errors,
+            hashes,
+            turns_since_last_write=3,
+            recent_minhash_jaccards=jaccards,
+        )
+        is True
+    )
+
+
+def test_thrashing_holds_back_on_diagnostic_turns_with_jaccard_one_under_three_writes() -> None:
+    """Phase 8.5.6 Bug 5 fix: Jaccard 1.0 + verification turns < 3 → hold back.
+
+    The exact v7 fingerprint: workspace MinHash is 1.0 (Claude wrote on an
+    earlier turn and is now diagnosing — content unchanged), but
+    turns_since_write < 3 because a write happened recently. The breaker
+    MUST hold back — this is productive verification, not thrashing.
+    """
+    err = "FAILED tests/test_x.py::test_y - AssertionError"
+    errors = (err, err, err)
+    jaccards = (1.0, 1.0)  # content stagnant (post-write diagnostics)
+    # turns_since_last_write < 3 → verification window, not thrashing.
+    for tsw in (0, 1, 2):
+        assert (
+            detect_thrashing(
+                errors,
+                None,
+                turns_since_last_write=tsw,
+                recent_minhash_jaccards=jaccards,
+            )
+            is False
+        ), f"breaker must hold back at turns_since_write={tsw}"
+
+
+def test_thrashing_backwards_compat_when_no_minhash_provided() -> None:
+    """Phase 8.5.6: no recent_minhash_jaccards → fall back to Phase 8.5.3 behavior.
+
+    Callers that haven't migrated to MinHash (legacy tests, older fixtures)
+    continue to use the binary three-signal AND. The new arg defaults to
+    None, which routes through the pre-8.5.6 paths.
+    """
+    err = "TypeError: unhashable"
+    errors = (err, err, err)
+    # Legacy three-signal path: errors + workspace-stagnant + tsw>=3 → fire.
+    assert (
+        detect_thrashing(
+            errors, ("h", "h", "h"), turns_since_last_write=3
+        )
+        is True
+    )
+    # Same call with explicit None for MinHash arg is equivalent.
+    assert (
+        detect_thrashing(
+            errors,
+            ("h", "h", "h"),
+            turns_since_last_write=3,
+            recent_minhash_jaccards=None,
+        )
+        is True
+    )
+    # Legacy single-signal path still works.
+    assert detect_thrashing((err, err, err)) is True
+
+
+def test_thrashing_minhash_path_requires_two_jaccards() -> None:
+    """Phase 8.5.6: fewer than 2 Jaccards → insufficient evidence, hold back.
+
+    Mirrors the workspace-hash signal: at least 2 cross-turn samples are
+    needed to claim the model is producing the same content.
+    """
+    err = "X"
+    errors = (err, err, err)
+    # 0 jaccards → empty tuple, not enough data.
+    assert (
+        detect_thrashing(
+            errors, None, turns_since_last_write=10, recent_minhash_jaccards=()
+        )
+        is False
+    )
+    # 1 jaccard → still not enough.
+    assert (
+        detect_thrashing(
+            errors,
+            None,
+            turns_since_last_write=10,
+            recent_minhash_jaccards=(0.95,),
+        )
+        is False
+    )

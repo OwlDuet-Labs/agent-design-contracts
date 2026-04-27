@@ -34,7 +34,7 @@ from .domain import (
     TypeMismatch,
 )
 from .sandbox import SandboxedEnvironment
-from .state import WorkspaceManager, compute_workspace_hash
+from .state import WorkspaceManager, compute_workspace_hash, compute_workspace_minhash
 from .tracing import (
     BlockEnded,
     BlockStarted,
@@ -409,6 +409,22 @@ class MorphismEvaluator:
         baseline_workspace_hash: str = compute_workspace_hash(
             self.workspace.repo_root, self.sandbox
         )
+        # Phase 8.5.6: track per-turn workspace MinHash signatures and the
+        # pairwise Jaccard scores between consecutive turns. The MinHash
+        # objects are held in memory only (not serialized into the trace);
+        # only the Jaccard floats reach the detector and the JSONL stream.
+        # The baseline MinHash is the pre-block snapshot; turn 0 computes
+        # its post-state MinHash and the Jaccard against this baseline goes
+        # into ``recent_minhash_jaccards[0]``. Each successive turn appends
+        # one Jaccard. Empty MinHash on either side → Jaccard 0.0 (no
+        # content overlap), which conservatively does NOT contribute to
+        # the stagnation signal. Lazy import keeps the worker importable
+        # without datasketch when only legacy tests run.
+        baseline_workspace_minhash = compute_workspace_minhash(
+            self.workspace.repo_root
+        )
+        recent_workspace_minhashes: list = [baseline_workspace_minhash]
+        recent_minhash_jaccards: list[float] = []
 
         # Phase 8.5.4: per-step max_turns override. ``block.max_turns > 0``
         # wins over the worker's class-level default; ``0`` (the SequenceStep
@@ -571,14 +587,35 @@ class MorphismEvaluator:
             # else: at least one hash is empty — observability degraded;
             # leave counter at its current value (conservative).
             recent_workspace_hashes.append(ws_hash)
+
+            # Phase 8.5.6: compute the post-state MinHash and the pairwise
+            # Jaccard against the prior turn's MinHash (or the pre-block
+            # baseline on turn 0). The Jaccard feeds the new content-
+            # divergence signal in detect_thrashing — Jaccard ≥ 0.9 means
+            # Claude is producing the same content as the prior turn.
+            # MinHash failure is degraded-to-0.0 Jaccard (treated as
+            # "no overlap" → conservatively does NOT contribute to the
+            # stagnation signal).
+            current_minhash = compute_workspace_minhash(
+                self.workspace.repo_root
+            )
+            prior_minhash = recent_workspace_minhashes[-1]
+            try:
+                turn_jaccard = float(current_minhash.jaccard(prior_minhash))
+            except Exception:  # noqa: BLE001 — observability primitive must not abort the loop
+                turn_jaccard = 0.0
+            recent_minhash_jaccards.append(turn_jaccard)
+            recent_workspace_minhashes.append(current_minhash)
+
             # Emit WorkspaceUnchanged when consecutive turns produce
             # identical hashes — observability-only signal independent of
             # whether the breaker ultimately fires. The check requires
             # at least 2 recorded hashes (this turn + prior); if the prior
             # is empty (compute failure) we skip emission rather than emit
             # a misleading "unchanged" event. The event also carries the
-            # current ``turns_since_write`` so a benchmark consumer can see
-            # the third signal independent of the breaker firing.
+            # current ``turns_since_write`` and ``minhash_jaccard`` so a
+            # benchmark consumer can see all three signals independent of
+            # the breaker firing.
             if (
                 len(recent_workspace_hashes) >= 2
                 and ws_hash
@@ -590,6 +627,7 @@ class MorphismEvaluator:
                         turn_index=turn,
                         workspace_hash=ws_hash,
                         turns_since_write=turns_since_last_write,
+                        minhash_jaccard=turn_jaccard,
                         wallclock_iso=_iso_now(),
                     )
                 )
@@ -597,6 +635,7 @@ class MorphismEvaluator:
                 tuple(recent_errors),
                 tuple(recent_workspace_hashes),
                 turns_since_last_write=turns_since_last_write,
+                recent_minhash_jaccards=tuple(recent_minhash_jaccards),
             ):
                 self.tracer.emit(
                     ThrashingDetected(

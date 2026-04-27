@@ -45,28 +45,33 @@ The runtime is implemented as four pure modules under `src/adc_harness/`, each c
 ---
 
 ### [Algorithm: detect_thrashing] <adc-harness-runtime-algo-01>
-Trajectory entropy detector. Returns `True` when the worker has produced three near-identical error traces in a row **AND** the workspace content hash has not changed across those three turns **AND** no write to the workspace has happened in the last three turns — i.e., the worker is generating identical errors *without* changing the code that produces them *and* not even attempting to. This is the actual fixed-point degeneration that warrants `Escalation`.
+Trajectory entropy detector. Returns `True` when the worker has produced three near-identical error traces in a row **AND** the worker's workspace content has not meaningfully changed across the last two turns (per the MinHash content-divergence signal) **AND** no write to the workspace has happened in the last three turns. This is the actual fixed-point degeneration that warrants `Escalation`.
 
-**Phase 8.5.2 two-signal AND (rationale).** The original single-signal detector (error similarity only) produced false positives when the model was iterating productively but slowly — e.g., editing a SQLAlchemy file 5 different ways, all of which still hit `OperationalError: no such table: tasks`. The error trace was identical because the test ran first and crashed before reaching the new code; the workspace WAS changing (Claude was writing different code each turn). Single-signal thrashing fired and escalated a real-progress run. The two-signal AND requires BOTH error similarity AND workspace stagnation: the first signal says "the world looks the same"; the second says "and you didn't change anything to make it different."
+**Phase 8.5.2–8.5.3 evolution.** The detector evolved from single-signal (error similarity only) → two-signal AND (errors + binary workspace stagnation, Phase 8.5.2) → three-signal AND with binary workspace stagnation + write-idleness (Phase 8.5.3). Each iteration tightened the false-positive surface but the *binary* workspace-hash signal remained the load-bearing stagnation measure, and that's what Phase 8.5.6 replaces.
 
-**Phase 8.5.3 third signal — turns_since_last_write (rationale).** Two-signal AND alone over-fires on **productive verification loops**. Concrete example from the Phase 8.5 v4 sweep, block `03_edge_cases_and_errors`:
+**Phase 8.5.6 content-divergence signal — MinHash supersedes binary stagnation (rationale).** The Phase 8.5 v7 sweep surfaced **Bug 5**: the binary workspace-hash signal misfires on legitimate read-only diagnostic turns mid-block. Concrete fingerprint from `.adc/sweep-8-5/04-task-002/trace/.../run-*.jsonl` block `02_extend_with_core_logic`:
 
-- Turn 0: `cat app.py && ls tests/ && cat tests/test_*.py` — pure read, exit 0, no write.
-- Turn 1: `cat -n app.py` — pure read, exit 0, no write.
-- Turn 2: `cat app.py | head -5 && wc -l app.py` — pure read, exit 0.
+- turn 1: `workspace_unchanged turns_since_write=2` (Claude inspects step 1 outputs)
+- turn 2: writes the required step 2 files
+- turn 3-4: `workspace_unchanged turns_since_write=1, 2` (Claude diffs and verifies what was written)
+- turn 5: `workspace_unchanged turns_since_write=3` → `thrashing_detected similarity=1.0` ← FALSE POSITIVE
 
-All three turns are the model **inspecting the workspace before deciding what to edit**. Errors are identical (verifier produced empty/repeated output because Claude hadn't started editing yet). Workspace is identical (no writes). Two-signal AND fires; the breaker escalates a healthy "still planning" loop and the entire task fails on a false positive.
+Claude was making real forward progress: inspecting → writing → verifying → writing. The breaker fired anyway because the binary stagnation signal coincidentally aligned with the other two on a turn after a real write.
 
-The third signal `turns_since_last_write` distinguishes verification from thrashing:
+The fundamental issue: **binary `workspace_unchanged` ∧ error similarity does not measure whether Claude is exploring vs spinning.** A workspace can change every turn (Claude rewrites the same file 5 times with cosmetic shuffles = real thrashing) and the binary signal misses it. Or workspace can be unchanged (Claude is verifying what was written = productive) and the binary signal misfires.
 
-- **Inspection-then-edit:** as soon as the model writes, the counter resets. Only sustained read-only spinning (counter ≥ 3) crosses the threshold.
-- **1 write + 2 verification (`pytest`) runs:** counter ends at 2 → breaker holds back. Verification doesn't count as stagnation.
-- **3 read/inspect turns in a row, no write attempts, identical errors, no workspace change:** counter ≥ 3 → all three signals fire → escalation is correct (Claude is genuinely stuck planning).
+**The MinHash signal.** Replace the binary stagnation signal with a content-divergence measurement. Walk all `.py` files under the workspace (excluding `.venv/`, `.git/`, `.adc/`, `__pycache__/`, etc.), line-shingle them, and compute a MinHash signature per turn. The pairwise Jaccard between consecutive turns' signatures lives in `[0.0, 1.0]`:
+- `1.0` → byte-equivalent line content (Claude is producing the same implementation; real thrashing if sustained)
+- `0.0` → totally disjoint content (Claude rewrote everything; obviously productive)
+- intermediate (e.g. `0.6`) → Claude rewrote ~40% of the lines (productive iteration)
+
+The new third signal becomes "the last 2 turn-over-turn Jaccards are both ≥ `MINHASH_JACCARD_THRESHOLD` (0.9)" — meaning Claude is producing essentially the same content as the prior turn for two turns in a row.
 
 **Inputs:**
 - `recent_errors: tuple[str, ...]` — Most recent error traces; only the last 3 are inspected.
-- `recent_workspace_hashes: tuple[str, ...] | None` — Most recent workspace content hashes per turn (one hash per turn captured AFTER tool dispatch + verification). Only the last 3 are inspected. Empty strings indicate "unable to compute" and are treated as unknown (do not contribute to stagnation). When `None` (legacy single-signal call shape), the algorithm degrades to error-similarity-only — preserving backwards compatibility with pre-8.5.2 callers and tests.
-- `turns_since_last_write: int` (default `0`) — Phase 8.5.3 third signal. The number of consecutive turns since the worker last produced a write to the workspace, as tracked by `MorphismEvaluator`. Default `0` is the most permissive value (the third signal cannot fire) — preserves Phase-8.5.2 two-signal behavior for callers not yet updated to track writes.
+- `recent_workspace_hashes: tuple[str, ...] | None` — Legacy binary workspace-hash signal (Phase 8.5.2). When `recent_minhash_jaccards` is supplied (the production path), this argument is **ignored** — the MinHash signal supersedes it. Retained in the signature for backwards compatibility with callers that haven't migrated to MinHash.
+- `turns_since_last_write: int` (default `0`) — Phase 8.5.3 write-idleness signal. The number of consecutive turns since the worker last produced a write to the workspace.
+- `recent_minhash_jaccards: tuple[float, ...] | None` (Phase 8.5.6, default `None`) — Pairwise MinHash Jaccard scores between consecutive turns. `recent_minhash_jaccards[-1]` is the Jaccard between the current turn's workspace and the prior turn's. When `None`, the algorithm falls back to the Phase 8.5.3 binary three-signal behavior — preserving backwards compatibility.
 
 **Algorithm:**
 ```
@@ -74,6 +79,7 @@ def detect_thrashing(
     recent_errors: tuple[str, ...],
     recent_workspace_hashes: tuple[str, ...] | None = None,
     turns_since_last_write: int = 0,
+    recent_minhash_jaccards: tuple[float, ...] | None = None,
 ) -> bool:
   if len(recent_errors) < 3:
     return False
@@ -83,41 +89,46 @@ def detect_thrashing(
   error_signal = sim_ab > 0.85 and sim_bc > 0.85
   if not error_signal:
     return False
-  # Backwards-compat: legacy callers pass no hashes — return on error signal.
-  if recent_workspace_hashes is None:
+  # Phase 8.5.6 path: MinHash content-divergence supersedes binary stagnation.
+  if recent_minhash_jaccards is not None:
+    if len(recent_minhash_jaccards) < 2:
+      return False
+    last_two = recent_minhash_jaccards[-2:]
+    if any(j < 0.9 for j in last_two):
+      return False
+    if turns_since_last_write < 3:
+      return False
     return True
-  if len(recent_workspace_hashes) < 3:
-    return False
-  last3_hashes = recent_workspace_hashes[-3:]
-  if not any(last3_hashes):  # all empty → unknown → conservative False
-    return False
-  if len(set(last3_hashes)) != 1:
-    return False
-  # Phase 8.5.3 third signal — verification turns don't count as stagnation.
-  if turns_since_last_write < 3:
-    return False
-  return True
+  # Backwards-compat ladder (Phase 8.5.3 and earlier — see source for detail).
+  ...
 ```
 
 Where `ratio(a, b) = 1 - levenshtein(a, b) / max(len(a), len(b))`.
 
-**Threshold:** `0.85` — chosen because empirically real progress changes at least ~15% of the trace text (line numbers, error positions, message wording); below this delta the worker is making cosmetic edits without resolving the underlying type mismatch.
+**Thresholds:**
+- `THRASHING_THRESHOLD = 0.85` — error-similarity threshold. Empirically real progress changes at least ~15% of the trace text (line numbers, error positions, message wording).
+- `MINHASH_JACCARD_THRESHOLD = 0.9` — content-divergence threshold. Jaccard ≥ 0.9 means 90%+ of the line shingles overlap with the prior turn — Claude is producing essentially the same code. Below this threshold there is meaningful content novelty turn-over-turn.
 
-**Workspace hash mechanism.** Computed by `[Tool: WorkspaceManager] <adc-harness-core-tool-03>`'s sibling `compute_workspace_hash(repo_root, sandbox)` — wraps `git stash create -u` (factors in untracked changes, no side effects) and falls back to the HEAD SHA when the tree is clean. Two successive calls between which no file changed return the same SHA; any net write yields a different SHA. Failure returns `""` (treated as unknown by the detector).
+**MinHash mechanism.** `compute_workspace_minhash(workspace, num_perm=128)` (in `state.py`) walks all `.py` files under the workspace (sorted, excluding `.venv/`, `.git/`, `.adc/`, `__pycache__/`, `node_modules/`, `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/`, `venv/`, `env/`). For each file: read text (best-effort UTF-8; binary/decode errors skipped), split into lines, strip whitespace, drop empty lines, encode each surviving line as bytes, update the MinHash. `num_perm=128` is the datasketch default (~0.07 Jaccard estimation error). Empty workspaces return an empty MinHash whose self-Jaccard is 1.0; this is "no Python content" which the detector handles via the other signals.
 
 **`turns_since_last_write` bookkeeping** (in `MorphismEvaluator._evaluate`): captured pre-block as the baseline workspace hash. Each turn after the post-state hash is computed: if non-empty current and prior hashes differ → reset counter to 0 (write happened); if equal → increment (no write); if either hash is empty → leave counter unchanged (observability gap, conservative).
 
+**MinHash bookkeeping** (in `MorphismEvaluator._evaluate`, Phase 8.5.6): the pre-block baseline MinHash is computed before the loop. Each turn after tool dispatch + verification, the post-state MinHash is computed and the Jaccard against the prior turn's MinHash is appended to `recent_minhash_jaccards`. Detector failure (any exception from `MinHash.jaccard`) yields `0.0` (treated as "no overlap" → conservatively does NOT contribute to stagnation).
+
+**Why MinHash supersedes rather than ANDs with binary stagnation.** Logically, requiring BOTH (binary workspace unchanged AND high MinHash Jaccard) is strictly stricter. But binary workspace unchanged false-fires on productive verification (the v7 Bug 5 fingerprint), and adding it as a required gate would re-introduce that false-fire in cases where Claude has the workspace bytes stable across diagnostic turns. The MinHash signal alone, combined with write-idleness, is the right cut.
+
 **Edge Cases:**
 - Fewer than 3 errors → `False` (insufficient evidence).
-- Fewer than 3 hashes when caller passes a non-`None` tuple → `False` (insufficient stagnation evidence).
-- All three recorded hashes empty → `False` (compute_workspace_hash failed; degrade conservatively rather than fire on missing observability).
+- Fewer than 2 Jaccards in `recent_minhash_jaccards` when supplied → `False` (insufficient cross-turn data).
+- Any of the last 2 Jaccards < 0.9 → `False` (Claude is producing different content).
 - `turns_since_last_write < 3` → `False` (verification loop, not thrashing).
 - Empty error strings → treated as identical (ratio = 1.0); 3 empty errors in a row implies the success_command silently succeeded and was misclassified — caller MUST audit.
+- `recent_minhash_jaccards is None` → fall back to Phase 8.5.3 binary three-signal behavior.
 
-**Companion event.** `MorphismEvaluator` emits a `WorkspaceUnchanged` `TraceEvent` (see `adc-harness-tracing-007.md` `[DataModel: TraceEvent]`) whenever consecutive turns produce identical workspace hashes. The event carries `turns_since_write` so a benchmark consumer can see all three signals independent of the breaker firing — useful when error traces vary or the model is in a verification loop (the breaker holds back; the trace records the partial signals for analysis).
+**Companion event.** `MorphismEvaluator` emits a `WorkspaceUnchanged` `TraceEvent` (see `adc-harness-tracing-007.md` `[DataModel: TraceEvent]`) whenever consecutive turns produce identical workspace hashes. The event carries `turns_since_write` AND `minhash_jaccard` so a benchmark consumer can see all three signals independent of the breaker firing — useful when the MinHash Jaccard is low (Claude is iterating) but the binary hash happens to match (verification cycle).
 
 **Parity:**
-- **Implementation Scope:** `src/adc_harness/circuit_breakers.py::detect_thrashing`, `src/adc_harness/state.py::compute_workspace_hash`, `src/adc_harness/worker.py` (loop wiring + `turns_since_last_write` bookkeeping + `WorkspaceUnchanged` emission)
+- **Implementation Scope:** `src/adc_harness/circuit_breakers.py::detect_thrashing`, `src/adc_harness/state.py::compute_workspace_hash`, `src/adc_harness/state.py::compute_workspace_minhash`, `src/adc_harness/worker.py` (loop wiring + `turns_since_last_write` + MinHash bookkeeping + `WorkspaceUnchanged` emission)
 - **Tests:**
   - `tests/test_breakers.py::test_thrashing_detected_on_identical_errors`
   - `tests/test_breakers.py::test_no_thrashing_below_threshold`
@@ -129,12 +140,26 @@ Where `ratio(a, b) = 1 - levenshtein(a, b) / max(len(a), len(b))`.
   - `tests/test_breakers.py::test_thrashing_does_not_fire_when_recent_write_exists`
   - `tests/test_breakers.py::test_thrashing_fires_only_after_three_turns_without_write`
   - `tests/test_breakers.py::test_thrashing_backwards_compat_when_turns_since_write_default`
+  - `tests/test_breakers.py::test_minhash_threshold_is_documented`
+  - `tests/test_breakers.py::test_thrashing_does_not_fire_when_minhash_jaccard_low`
+  - `tests/test_breakers.py::test_thrashing_fires_when_all_three_signals_align_with_minhash`
+  - `tests/test_breakers.py::test_thrashing_holds_back_on_diagnostic_turns_with_jaccard_one_under_three_writes`
+  - `tests/test_breakers.py::test_thrashing_backwards_compat_when_no_minhash_provided`
+  - `tests/test_breakers.py::test_thrashing_minhash_path_requires_two_jaccards`
   - `tests/test_state.py::test_compute_workspace_hash_changes_on_file_write`
   - `tests/test_state.py::test_compute_workspace_hash_stable_when_unchanged`
+  - `tests/test_state.py::test_compute_workspace_minhash_empty_returns_empty`
+  - `tests/test_state.py::test_compute_workspace_minhash_identical_files_jaccard_one`
+  - `tests/test_state.py::test_compute_workspace_minhash_disjoint_files_jaccard_zero`
+  - `tests/test_state.py::test_compute_workspace_minhash_excludes_venv_and_git`
+  - `tests/test_state.py::test_compute_workspace_minhash_partial_overlap_intermediate_jaccard`
   - `tests/test_worker.py::test_evaluator_passes_workspace_hashes_to_thrashing_detector`
   - `tests/test_worker.py::test_worker_tracks_turns_since_write_per_block`
   - `tests/test_worker.py::test_turns_since_write_resets_on_workspace_change`
   - `tests/test_worker.py::test_turns_since_write_increments_on_unchanged_workspace`
+  - `tests/test_worker.py::test_worker_passes_minhash_jaccards_to_thrashing_detector`
+  - `tests/test_worker.py::test_worker_tracks_minhash_jaccards_across_turns`
+  - `tests/test_worker.py::test_worker_emits_minhash_jaccard_on_workspace_unchanged_event`
 
 ### [Tool: yield_to_architect] <adc-harness-runtime-tool-01>
 A tool exposed to the LLM worker that lets it explicitly emit the `Escalation` Coproduct variant. When the model recognizes the task is under-specified or out-of-scope, calling this tool is the typed alternative to looping on bad attempts. The tool name retains the legacy `_to_architect` suffix; the actual recipient of the escalation is the `HarnessManager` agent (see `adc-harness-manager-004.md`), which triages the reason and either mutates the contract or surfaces to a human.

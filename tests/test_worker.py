@@ -589,7 +589,13 @@ def test_evaluator_passes_workspace_hashes_to_thrashing_detector(
 
     real_detector = worker_mod.detect_thrashing
 
-    def _spy(errors, hashes=None, *, turns_since_last_write: int = 0):
+    def _spy(
+        errors,
+        hashes=None,
+        *,
+        turns_since_last_write: int = 0,
+        recent_minhash_jaccards=None,
+    ):
         captured_calls.append((tuple(errors), None if hashes is None else tuple(hashes)))
         # Always return False so the loop runs to completion → easier to
         # assert N captures rather than racing the breaker.
@@ -644,12 +650,25 @@ def _spy_thrashing_capture(monkeypatch, captured: list) -> None:
     """
     import src.adc_harness.worker as worker_mod
 
-    def _spy(errors, hashes=None, *, turns_since_last_write: int = 0):
+    def _spy(
+        errors,
+        hashes=None,
+        *,
+        turns_since_last_write: int = 0,
+        recent_minhash_jaccards=None,
+    ):
         captured.append(
             (
                 tuple(errors),
                 None if hashes is None else tuple(hashes),
-                {"turns_since_last_write": turns_since_last_write},
+                {
+                    "turns_since_last_write": turns_since_last_write,
+                    "recent_minhash_jaccards": (
+                        None
+                        if recent_minhash_jaccards is None
+                        else tuple(recent_minhash_jaccards)
+                    ),
+                },
             )
         )
         return False
@@ -768,3 +787,142 @@ def test_turns_since_write_resets_on_workspace_change(tmp_path, monkeypatch) -> 
     assert counters[1] >= 1, f"turn 1 (no write) expected >=1; got {counters}"
     assert counters[2] >= 2, f"turn 2 (no write) expected >=2; got {counters}"
     assert counters[3] >= 3, f"turn 3 (no write) expected >=3; got {counters}"
+
+
+# -----------------------------------------------------------------------------
+# Phase 8.5.6 — MinHash content-divergence signal: tracking, dispatch, emission
+# adc-harness-runtime-algo-01 + adc-harness-tracing-dm-01
+# -----------------------------------------------------------------------------
+
+
+def test_worker_passes_minhash_jaccards_to_thrashing_detector(
+    tmp_path, monkeypatch
+) -> None:
+    """Phase 8.5.6: the worker MUST pass ``recent_minhash_jaccards`` as a kwarg.
+
+    Production callers MUST supply the new arg — without it the breaker
+    falls back to the legacy three-signal path, which is precisely the
+    over-firing behavior we're fixing.
+    """
+    captured: list = []
+    _spy_thrashing_capture(monkeypatch, captured)
+
+    responses = [LLMResponse(summary=f"turn-{i}") for i in range(4)]
+    client = _ScriptedClient(responses)
+    evaluator = _make_evaluator(tmp_path, client, max_turns=4)
+    cmd = "sh -c 'echo same-output; exit 1'"
+    evaluator.evaluate_morphism(
+        _step("minhash_jaccard_dispatch", cmd), _contract()
+    )
+
+    assert len(captured) == 4
+    for _errors, _hashes, kwargs in captured:
+        assert "recent_minhash_jaccards" in kwargs, (
+            "worker MUST pass recent_minhash_jaccards as a keyword arg"
+        )
+        # Each call gets a tuple of floats (or None on first turn before
+        # any cross-turn measurement is possible — but the worker should
+        # always supply a tuple, possibly empty).
+        jaccards = kwargs["recent_minhash_jaccards"]
+        assert jaccards is not None, (
+            "worker MUST always supply a tuple, never None (Phase 8.5.6 contract)"
+        )
+        assert isinstance(jaccards, tuple)
+        for j in jaccards:
+            assert isinstance(j, float)
+            assert 0.0 <= j <= 1.0, f"Jaccard out of [0,1]: {j}"
+
+
+def test_worker_tracks_minhash_jaccards_across_turns(
+    tmp_path, monkeypatch
+) -> None:
+    """Phase 8.5.6: the jaccards tuple grows by exactly 1 per failing turn.
+
+    Mirrors the workspace_hashes growth contract from Phase 8.5.2 — turn N
+    detector call sees N jaccards (one per cross-turn measurement after
+    the pre-block baseline).
+    """
+    captured: list = []
+    _spy_thrashing_capture(monkeypatch, captured)
+
+    responses = [LLMResponse(summary=f"turn-{i}") for i in range(4)]
+    client = _ScriptedClient(responses)
+    evaluator = _make_evaluator(tmp_path, client, max_turns=4)
+    cmd = "sh -c 'echo identical; exit 1'"
+    evaluator.evaluate_morphism(
+        _step("minhash_jaccard_growth", cmd), _contract()
+    )
+
+    assert len(captured) == 4
+    for i, (_errors, _hashes, kwargs) in enumerate(captured, start=1):
+        jaccards = kwargs["recent_minhash_jaccards"]
+        assert len(jaccards) == i, (
+            f"turn {i}: expected {i} jaccards recorded so far, got {len(jaccards)}"
+        )
+
+
+def test_worker_emits_minhash_jaccard_on_workspace_unchanged_event(
+    tmp_path,
+) -> None:
+    """Phase 8.5.6: WorkspaceUnchanged events MUST carry the per-turn Jaccard.
+
+    Drives the worker through 3 read-only failing turns (no tool calls).
+    The post-state workspace is identical across turns → workspace_unchanged
+    fires from turn 1 onward. Each emitted event MUST carry a non-default
+    minhash_jaccard (since both turns produced identical .py content the
+    Jaccard should be ~1.0).
+    """
+    from src.adc_harness.tracing import Tracer, WorkspaceUnchanged
+
+    # IMPORTANT: trace dir MUST live OUTSIDE the workspace, otherwise the
+    # JSONL file grows turn-over-turn (each Tracer.emit appends a line),
+    # which `compute_workspace_hash` would see via `git status --porcelain
+    # -uall` as a changing untracked file → false workspace_changed signal.
+    # Phase 8.5.2's `.gitignore` discipline avoids this in production
+    # (.adc/ is gitignored, so it doesn't show in porcelain), but the
+    # bare-bones test repo has no .gitignore. Place the trace dir in a
+    # sibling directory so it's invisible to the workspace.
+    trace_dir = tmp_path.parent / "trace_phase_8_5_6"
+    tracer = Tracer(trace_dir=trace_dir, run_id="phase-8-5-6-emit")
+
+    responses = [LLMResponse(summary=f"turn-{i}") for i in range(3)]
+    client = _ScriptedClient(responses)
+    evaluator = _make_evaluator(tmp_path, client, max_turns=3)
+    evaluator.tracer = tracer
+
+    cmd = "sh -c 'echo same; exit 1'"
+    try:
+        evaluator.evaluate_morphism(
+            _step("emit_minhash_jaccard", cmd), _contract()
+        )
+    finally:
+        tracer.close()
+
+    # Read the JSONL back and find any WorkspaceUnchanged events.
+    import json
+
+    trace_path = trace_dir / "run-phase-8-5-6-emit.jsonl"
+    assert trace_path.exists(), "tracer should have written the JSONL"
+    workspace_unchanged_events = []
+    for line in trace_path.read_text().splitlines():
+        if not line.strip():
+            continue
+        payload = json.loads(line)
+        if payload.get("event_type") == "workspace_unchanged":
+            workspace_unchanged_events.append(payload)
+
+    assert workspace_unchanged_events, (
+        "expected at least one WorkspaceUnchanged event over 3 read-only turns"
+    )
+    for evt in workspace_unchanged_events:
+        assert "minhash_jaccard" in evt, (
+            f"event MUST carry minhash_jaccard field; got {evt!r}"
+        )
+        j = evt["minhash_jaccard"]
+        assert isinstance(j, float)
+        assert 0.0 <= j <= 1.0, f"Jaccard out of [0,1]: {j}"
+        # No .py writes happened across turns → Jaccard should be ~1.0.
+        # Allow some slack for MinHash estimation noise.
+        assert j >= 0.9, (
+            f"read-only turns expected Jaccard >= 0.9; got {j}"
+        )

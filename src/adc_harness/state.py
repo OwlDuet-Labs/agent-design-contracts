@@ -12,6 +12,7 @@ inherit timeout and stdin-killing protections per ``[Constraint: Paranoid I/O]``
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 from .sandbox import SandboxedEnvironment
 
@@ -220,8 +221,104 @@ def compute_workspace_hash(
     return h.hexdigest()
 
 
+# Directory names excluded from the MinHash walk. These are not implementation
+# content — they are environment, build, or harness internal state — and
+# including them either inflates the signature (large numpy/pytest source)
+# or pollutes it with the harness's own observability (`.adc/`).
+_MINHASH_EXCLUDED_DIRS: frozenset[str] = frozenset(
+    {".venv", "__pycache__", ".git", ".adc", "node_modules", ".pytest_cache",
+     ".mypy_cache", ".ruff_cache", "venv", "env"}
+)
+
+
+# ADC-IMPLEMENTS: adc-harness-runtime-algo-01
+def compute_workspace_minhash(
+    workspace: Path | str, num_perm: int = 128
+):
+    """Content-divergence MinHash signature for the workspace.
+
+    Used by ``[Algorithm: detect_thrashing] <adc-harness-runtime-algo-01>``'s
+    Phase 8.5.6 four-signal AND. Two signatures from successive turns can be
+    compared via ``.jaccard(other)`` to estimate content overlap in [0.0, 1.0]:
+
+    - ``1.0`` → byte-equivalent line content across the two turns; Claude is
+      producing the same implementation (real thrashing if the turns are
+      sustained).
+    - ``0.0`` → totally disjoint line content; Claude is exploring genuinely
+      new code.
+    - intermediate (e.g. ``0.6``) → Claude rewrote roughly 40% of the lines;
+      productive iteration.
+
+    **Mechanism.** Walk all ``.py`` files under ``workspace`` (sorted for
+    determinism), excluding the directories in ``_MINHASH_EXCLUDED_DIRS``
+    (.venv, .git, .adc, __pycache__, node_modules, …). For each file:
+
+    1. Read text (best-effort UTF-8; binary files / decode errors are skipped).
+    2. Split on newlines.
+    3. Strip whitespace from each line and drop empty lines.
+    4. Encode each surviving line as bytes (UTF-8) and update the MinHash.
+
+    The shingle granularity is **one line per shingle** — coarse enough that
+    a single inserted blank line doesn't perturb the signature wildly, fine
+    enough that meaningful edits (renaming a function, changing a return
+    statement) shift the Jaccard noticeably. ``num_perm=128`` is the
+    datasketch default and gives a Jaccard estimation error of ~0.07.
+
+    **Empty workspace.** A directory with no ``.py`` files (or where every
+    file is excluded / unreadable) returns an empty ``MinHash`` whose
+    ``.jaccard(other)`` against any other empty MinHash is ``1.0`` and
+    against any non-empty MinHash is ``0.0`` — datasketch's documented
+    semantics. Callers must treat this as "no Python content yet" and
+    interpret jaccards accordingly.
+
+    **Returns:** a ``datasketch.MinHash`` instance. The ``MinHash`` object is
+    held in memory only (not serialized into the trace); only the pairwise
+    Jaccard floats reach the JSONL stream.
+
+    **Determinism.** Identical workspaces (same file contents, same paths)
+    produce identical MinHashes when constructed with the same ``num_perm``.
+    The walk is sorted; line ordering is preserved; whitespace stripping is
+    deterministic.
+    """
+    from datasketch import MinHash  # imported lazily so import-time of state.py stays cheap
+
+    minhash = MinHash(num_perm=num_perm)
+    root = Path(workspace)
+    if not root.is_dir():
+        return minhash
+
+    # Sorted walk for deterministic output. ``Path.rglob`` does not guarantee
+    # order across platforms; sort the materialized list.
+    candidates: list[Path] = []
+    for path in root.rglob("*.py"):
+        # Skip files inside any excluded directory anywhere in their path.
+        rel_parts = path.relative_to(root).parts
+        if any(part in _MINHASH_EXCLUDED_DIRS for part in rel_parts):
+            continue
+        if not path.is_file():
+            continue
+        candidates.append(path)
+    candidates.sort()
+
+    for path in candidates:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            # Unreadable / binary-with-.py-extension: skip rather than abort.
+            # The detector treats partial coverage as best-effort observability.
+            continue
+        for raw_line in text.split("\n"):
+            line = raw_line.strip()
+            if not line:
+                continue
+            minhash.update(line.encode("utf-8"))
+
+    return minhash
+
+
 __all__ = [
     "WorkspaceCorruptedError",
     "WorkspaceManager",
     "compute_workspace_hash",
+    "compute_workspace_minhash",
 ]

@@ -190,12 +190,22 @@ class WorkspaceUnchanged:
     which combined with the other two signals fires the breaker. Default
     ``0`` keeps the field optional for any external replay tool that
     constructs events without the new metadata.
+
+    Phase 8.5.6 adds ``minhash_jaccard`` — the content-divergence signal
+    that supersedes binary workspace stagnation in the new three-signal AND.
+    The Jaccard between this turn's workspace MinHash and the prior turn's,
+    in [0.0, 1.0]: ``1.0`` = byte-equivalent line content (Claude is producing
+    the same code), ``0.0`` = totally disjoint (Claude rewrote everything),
+    intermediate = productive iteration. The breaker fires when the last 2
+    Jaccards both exceed ``MINHASH_JACCARD_THRESHOLD`` (0.9). Default
+    ``0.0`` keeps the field optional for legacy replay tools.
     """
 
     block_id: str = ""
     turn_index: int = 0
     workspace_hash: str = ""
     turns_since_write: int = 0
+    minhash_jaccard: float = 0.0
     event_type: str = "workspace_unchanged"
     event_schema_version: str = "1.0"
     wallclock_iso: str = ""
