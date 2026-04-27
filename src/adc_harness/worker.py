@@ -312,6 +312,7 @@ class MorphismEvaluator:
         max_turns: int = MAX_TURNS,
         tracer=None,  # noqa: ANN001 — Tracer | NullTracer
         step_index: int = 0,
+        step_started_at: float = 0.0,
     ) -> None:
         self.router = router
         self.sandbox = sandbox
@@ -322,6 +323,15 @@ class MorphismEvaluator:
         # ``step_index`` is mutable so a runtime walking ``contract.sequence``
         # can update it before each ``evaluate_morphism`` call. Defaults to 0.
         self.step_index = step_index
+        # ``step_started_at`` is a wall-clock timestamp (``time.time()``)
+        # recorded by the runtime immediately before the worker begins a
+        # step. It is the freshness threshold used by ``CumulativeVerifier``'s
+        # file-presence pre-check (Phase 8.4). Wall-clock is required because
+        # filesystem ``st_mtime`` is wall-clock; comparing a monotonic value
+        # against ``mtime`` is a category error. Default ``0.0`` makes any
+        # pre-existing file count as fresh, preserving backwards compatibility
+        # for callers that do not set this field.
+        self.step_started_at = step_started_at
 
     def evaluate_morphism(
         self, block: SequenceStep, contract: ADCContract
@@ -470,7 +480,9 @@ class MorphismEvaluator:
                     )
                 )
 
-            outcome = self.verifier.verify(block)
+            outcome = self.verifier.verify(
+                block, step_started_at=self.step_started_at
+            )
             if outcome.passed:
                 sha = self.workspace.commit(f"adc-harness: {block.step_id}")
                 self._emit_turn_ended(block.step_id, turn, turn_started_at)

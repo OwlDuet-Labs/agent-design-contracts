@@ -4,10 +4,13 @@ Validates Parity for:
 - adc-harness-core-datamodel-01..06
 - adc-harness-core-constraint-02 (frozen-dataclass discipline)
 - adc-harness-core-constraint-03 (Coproduct match-exhaustiveness)
+
+Phase 8.4 additions cover the new ``SequenceStep.expected_outputs`` field.
 """
 from __future__ import annotations
 
 import dataclasses
+import pathlib
 
 import pytest
 
@@ -124,6 +127,50 @@ def test_all_results_are_frozen_dataclasses() -> None:
         instance = cls()
         with pytest.raises(dataclasses.FrozenInstanceError):
             setattr(instance, field_name, value)
+
+
+# -----------------------------------------------------------------------------
+# Phase 8.4 — SequenceStep.expected_outputs
+# adc-harness-core-datamodel-02
+# -----------------------------------------------------------------------------
+
+
+def test_sequence_step_expected_outputs_default_empty() -> None:
+    """``expected_outputs`` defaults to an empty tuple (backwards compatible)."""
+    step = SequenceStep(step_id="01_default")
+    assert step.expected_outputs == ()
+    # Frozen-dataclass discipline: cannot mutate.
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        step.expected_outputs = (pathlib.Path("x"),)  # type: ignore[misc]
+
+
+def test_sequence_step_round_trips_expected_outputs() -> None:
+    """Construction with explicit paths preserves the tuple verbatim."""
+    paths = (pathlib.Path("app.py"), pathlib.Path("tests/test_app.py"))
+    step = SequenceStep(
+        step_id="01_with_outputs",
+        success_command="pytest tests/ -q",
+        expected_outputs=paths,
+    )
+    assert step.expected_outputs == paths
+    # The tuple-of-Path round-trips through ADCContract.from_dict too.
+    contract = ADCContract.from_dict(
+        {
+            "intent": "x",
+            "global_rules": [],
+            "sequence": [
+                {
+                    "step_id": "01_yaml",
+                    "description": "d",
+                    "complexity": "routine_coding",
+                    "low_level_tools": ["run_bash"],
+                    "success_command": "pytest tests/ -q",
+                    "expected_outputs": ["app.py", "tests/test_app.py"],
+                }
+            ],
+        }
+    )
+    assert contract.sequence[0].expected_outputs == paths
 
 
 def test_match_exhaustiveness() -> None:

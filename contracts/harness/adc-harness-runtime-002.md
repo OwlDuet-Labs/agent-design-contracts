@@ -114,32 +114,56 @@ A tool exposed to the LLM worker that lets it explicitly emit the `Escalation` C
 ---
 
 ### [Algorithm: CumulativeVerifier] <adc-harness-runtime-algo-02>
-Implements Intersection Types over the harness execution. Maintains a ledger of all success commands that have previously passed; verifying step *N* re-runs *all* of them plus *N*'s own command. A regression in any prior invariant promotes the result to `TypeMismatch`.
+Implements Intersection Types over the harness execution. Maintains a ledger of all success commands that have previously passed; verifying step *N* runs (a) a per-step file-presence pre-check, then (b) `step.success_command`, then (c) re-runs *every* prior ledger command. A failure at any layer promotes the result to a failed `VerifierOutcome`.
 
 **State:**
 - `ledger: list[tuple[str, str]]` — Ordered list of `(step_id, success_command)` tuples for all steps verified so far.
 
-**Operations:**
+**Inputs:**
+- `step: SequenceStep` — the step being verified.
+- `step_started_at: float` — wall-clock timestamp (`time.time()`) captured by the orchestrator immediately before the worker begins the step. Used as the freshness threshold for the file-presence check. **Must be wall-clock**, not `time.monotonic()`, because filesystem `st_mtime` is wall-clock and the comparison `mtime > step_started_at` is otherwise a category error (the two clocks have unrelated origins). Defaults to `0.0` so old call sites without the timestamp degrade to "any pre-existing file is fresh enough" (preserving backwards compatibility for tests that do not pass the field).
+
+**Operations (Intersection-Type discipline; ALL three layers must pass):**
 ```
-def verify(step: SequenceStep) -> VerifierOutcome:
-  # 1. Local invariant
+def verify(step: SequenceStep, step_started_at: float = 0.0) -> VerifierOutcome:
+  # 0. Per-step file-presence pre-check (cheap, deterministic, no subprocess).
+  #    Skipped when expected_outputs is empty (backwards compatible).
+  if step.expected_outputs:
+    missing_or_stale = []
+    for rel_path in step.expected_outputs:
+      abs_path = (Path(repo_root) / rel_path).resolve()
+      if not abs_path.exists():
+        missing_or_stale.append(f"missing: {rel_path}")
+        continue
+      if abs_path.stat().st_mtime <= step_started_at:
+        missing_or_stale.append(f"stale (mtime <= step_started_at): {rel_path}")
+    if missing_or_stale:
+      return VerifierOutcome(
+          passed=False,
+          failed_step_id=step.step_id,
+          trace="expected_outputs check failed:\n" + "\n".join(missing_or_stale),
+      )
+  # 1. Local invariant — the step's own success_command.
   local = sandbox.run(shlex.split(step.success_command), cwd=repo_root)
   if local.exit_code != 0:
     return VerifierOutcome(passed=False, failed_step_id=step.step_id, trace=local.output)
-  # 2. Intersection: every prior invariant must STILL hold
+  # 2. Intersection: every prior invariant must STILL hold.
   for prior_id, prior_cmd in self.ledger:
     prior = sandbox.run(shlex.split(prior_cmd), cwd=repo_root)
     if prior.exit_code != 0:
       return VerifierOutcome(passed=False, failed_step_id=prior_id, trace=prior.output)
-  # 3. Extend ledger only after full intersection passes
+  # 3. Extend ledger only after full intersection passes.
   self.ledger.append((step.step_id, step.success_command))
   return VerifierOutcome(passed=True, failed_step_id="", trace="")
 ```
 
 **Why intersection ordering matters:**
-- Local-first short-circuits the common case (the new step is what's broken).
+- File-presence FIRST: cheapest deterministic gate; rejects "the step did no work" trivially. This is the structural guard against the Phase 8.3 loophole where a broad `success_command` (e.g., `pytest tests/ -q`) trivially passed on artifacts created by earlier steps without the current step doing anything.
+- Local command short-circuits the common case (the new step's behavior is what's broken).
 - Re-running priors catches the rarer-but-deadlier case: the new step's diff broke an old invariant.
 - Ledger extension happens *after* full intersection passes, so a regression cannot pollute future verifications.
+
+**Backwards Compatibility:** When `step.expected_outputs == ()`, layer 0 is a no-op and the algorithm reduces exactly to the v1 behavior. All pre-Phase-8.4 contracts (and tests calling `verify(step)` without `step_started_at`) continue to work unchanged.
 
 **Parity:**
 - **Implementation Scope:** `src/adc_harness/verifier.py::CumulativeVerifier`
@@ -148,6 +172,11 @@ def verify(step: SequenceStep) -> VerifierOutcome:
   - `tests/test_verifier.py::test_verify_fails_on_local_command`
   - `tests/test_verifier.py::test_verify_fails_when_prior_invariant_regresses`
   - `tests/test_verifier.py::test_ledger_not_extended_on_failure`
+  - `tests/test_verifier.py::test_presence_check_passes_when_outputs_exist_and_fresh`
+  - `tests/test_verifier.py::test_presence_check_fails_when_output_missing`
+  - `tests/test_verifier.py::test_presence_check_fails_when_output_stale`
+  - `tests/test_verifier.py::test_presence_check_skipped_when_expected_outputs_empty`
+  - `tests/test_verifier.py::test_intersection_still_runs_after_presence_passes`
 
 ### [DataModel: VerifierOutcome] <adc-harness-runtime-datamodel-01>
 Result type returned by `CumulativeVerifier.verify`.
@@ -404,6 +433,25 @@ The subprocess entry point for the harness Compiler. Exposes `python -m adc_harn
   - `tests/test_runtime.py::test_cli_exit_130_on_mismatch`
   - `tests/test_runtime.py::test_cli_exit_140_on_escalation`
   - `tests/test_runtime.py::test_cli_emits_runtime_report_json_to_stdout`
+
+### [TestScenario: Per-Step File Presence] <adc-harness-runtime-test-05>
+Validates the per-step file-presence pre-check that closes the Phase 8.3 "no-op step" loophole.
+
+**Acceptance Command:**
+```
+pytest tests/test_verifier.py
+```
+
+**Pass Criteria:**
+- A step with non-empty `expected_outputs` whose declared paths exist AND whose `mtime > step_started_at` passes the pre-check; the algorithm proceeds to the local `success_command`.
+- A step whose declared output is MISSING returns `VerifierOutcome(passed=False, failed_step_id=<this>)` with a trace listing the missing path. The local `success_command` is NOT invoked (cheap pre-check short-circuits).
+- A step whose declared output exists but has `mtime <= step_started_at` (i.e. a pre-existing stale artifact) returns `VerifierOutcome(passed=False, failed_step_id=<this>)` with a trace identifying the stale path.
+- A step with `expected_outputs=()` (the empty default) skips the pre-check entirely; the algorithm runs unchanged from its v1 form (backwards compatibility).
+- After the pre-check passes, the existing intersection-type loop (local + all prior commands) runs as before — both layers must pass for `passed=True`.
+
+**Parity:**
+- **Implementation Scope:** `src/adc_harness/verifier.py::CumulativeVerifier.verify`
+- **Tests:** `tests/test_verifier.py` (presence-check tests added in Phase 8.4)
 
 ### [TestScenario: Runtime Orchestrator Sequential and Atomic] <adc-harness-runtime-test-04>
 Validates step 07 success.

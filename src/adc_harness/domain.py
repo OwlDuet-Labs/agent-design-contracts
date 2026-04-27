@@ -25,6 +25,16 @@ class SequenceStep:
     """A single ordered step in an ``ADCContract.sequence``.
 
     Fields mirror ``[DataModel: SequenceStep] <adc-harness-core-datamodel-02>``.
+
+    ``expected_outputs`` (Phase 8.4) is a tuple of repo-relative paths the step
+    MUST create or modify. Empty tuple = no presence check (backwards
+    compatible). When non-empty, ``CumulativeVerifier.verify`` runs a
+    file-presence pre-check (each path must exist and its ``mtime`` must be
+    strictly greater than ``step_started_at``) before invoking
+    ``success_command``. This closes the Phase 8.3 loophole where a broad
+    ``success_command`` (e.g., ``pytest tests/ -q``) trivially passed on
+    artifacts created by earlier steps without the current step doing any
+    work.
     """
 
     step_id: str = ""
@@ -32,6 +42,7 @@ class SequenceStep:
     complexity: str = ""
     low_level_tools: tuple[str, ...] = ()
     success_command: str = ""
+    expected_outputs: tuple[pathlib.Path, ...] = ()
 
 
 # ADC-IMPLEMENTS: adc-harness-core-datamodel-01
@@ -76,6 +87,7 @@ class ADCContract:
             if not isinstance(item, dict):
                 continue
             tools_raw = item.get("low_level_tools", []) or []
+            outputs_raw = item.get("expected_outputs", []) or []
             steps.append(
                 SequenceStep(
                     step_id=str(item.get("step_id", "") or ""),
@@ -83,6 +95,7 @@ class ADCContract:
                     complexity=str(item.get("complexity", "") or ""),
                     low_level_tools=tuple(str(t) for t in tools_raw),
                     success_command=str(item.get("success_command", "") or ""),
+                    expected_outputs=tuple(pathlib.Path(str(p)) for p in outputs_raw),
                 )
             )
         return cls(intent=intent, global_rules=global_rules, sequence=tuple(steps))

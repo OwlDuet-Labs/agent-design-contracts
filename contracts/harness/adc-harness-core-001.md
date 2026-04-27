@@ -99,10 +99,16 @@ A single ordered step in an `ADCContract.sequence`.
 - `complexity: str` — One of `"planning"`, `"complex_logic"`, `"routine_coding"`; routes to a model tier via `DynamicModelRouter`
 - `low_level_tools: tuple[str, ...]` — Tool names available to the worker for this step (e.g., `("read_file", "edit_hunk", "run_bash")`)
 - `success_command: str` — Shell command whose exit-0 status proves the step's local invariant
+- `expected_outputs: tuple[pathlib.Path, ...]` — File paths (relative to repo root) that this step MUST create or modify. Defaults to `()` (no presence check; backwards compatible). When non-empty, `CumulativeVerifier.verify` runs a per-step file-presence check BEFORE the `success_command` — each path must exist AND have an `mtime` strictly greater than the recorded `step_started_at` monotonic timestamp. This closes the Phase 8.3 loophole where steps with broad `success_command` (e.g., `pytest tests/ -q`) could trivially pass on artifacts created by earlier steps without doing any work themselves.
+
+**Functional Design Note:** `expected_outputs=()` is the identity value (no presence check), preserving backwards compatibility with all pre-Phase-8.4 contracts. Tuple-of-`Path` keeps the field immutable and frozen.
 
 **Parity:**
 - **Implementation Scope:** `src/adc_harness/domain.py::SequenceStep`
-- **Tests:** `tests/test_domain.py::test_sequence_step_construction`
+- **Tests:**
+  - `tests/test_domain.py::test_sequence_step_construction`
+  - `tests/test_domain.py::test_sequence_step_expected_outputs_default_empty`
+  - `tests/test_domain.py::test_sequence_step_round_trips_expected_outputs`
 
 ### [DataModel: ProofSuccess] <adc-harness-core-datamodel-03>
 Coproduct variant emitted when an evaluation produces a candidate implementation that satisfies the step's `success_command` and the cumulative intersection ledger.

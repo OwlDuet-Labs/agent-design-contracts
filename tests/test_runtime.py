@@ -220,6 +220,49 @@ def test_snapshot_taken_per_iteration(tmp_path) -> None:
 
 
 # -----------------------------------------------------------------------------
+# Phase 8.4 — runtime sets worker.step_started_at to a monotonic timestamp
+# -----------------------------------------------------------------------------
+
+
+class _StepStartedAtTrackingWorker:
+    """Worker stub that records the value of ``step_started_at`` on every call.
+
+    The runtime is expected to set ``worker.step_started_at`` to a monotonic
+    timestamp BEFORE invoking ``evaluate_morphism``. This stub captures the
+    value at call time so the test can assert (a) it is non-zero and (b) it
+    increases monotonically across iterations.
+    """
+
+    step_started_at: float = 0.0
+    step_index: int = 0
+
+    def __init__(self, results: list) -> None:
+        self._results = list(results)
+        self.captured: list[float] = []
+
+    def evaluate_morphism(self, block, contract):  # noqa: ANN001
+        self.captured.append(self.step_started_at)
+        return self._results.pop(0)
+
+
+def test_runtime_sets_step_started_at_on_worker(tmp_path) -> None:
+    """HarnessRuntime.run records a monotonic step_started_at per iteration."""
+    results = [
+        ProofSuccess(git_sha="a" * 40, step_id="01"),
+        ProofSuccess(git_sha="b" * 40, step_id="02"),
+    ]
+    worker = _StepStartedAtTrackingWorker(results)
+    runtime, _workspace = _make_runtime(tmp_path, worker)
+    contract = ADCContract(sequence=(_step("01"), _step("02")))
+    runtime.run(contract)
+    # Each iteration recorded a fresh, non-zero monotonic timestamp.
+    assert len(worker.captured) == 2
+    assert all(ts > 0.0 for ts in worker.captured)
+    # Monotonic clock guarantees the second timestamp is >= the first.
+    assert worker.captured[1] >= worker.captured[0]
+
+
+# -----------------------------------------------------------------------------
 # adc-harness-runtime-tool-03 — match-exhaustiveness
 # -----------------------------------------------------------------------------
 

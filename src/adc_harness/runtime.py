@@ -23,6 +23,7 @@ import datetime
 import json
 import os
 import sys
+import time
 from dataclasses import dataclass
 
 from .domain import (
@@ -88,6 +89,17 @@ class HarnessRuntime:
             # (Phase 8 wiring; older workers may not). Best-effort.
             if hasattr(self.worker, "step_index"):
                 self.worker.step_index = step_index
+            # Phase 8.4: record a wall-clock timestamp BEFORE the worker
+            # begins the block so the verifier's per-step file-presence
+            # pre-check has a freshness threshold. ``time.time()`` is used
+            # (not ``time.monotonic()``) because the threshold is compared
+            # against filesystem ``st_mtime`` — also wall-clock — and the two
+            # clocks share no origin, so a monotonic timestamp would be a
+            # category error. Best-effort: workers without the field simply
+            # ignore it.
+            step_started_at = time.time()
+            if hasattr(self.worker, "step_started_at"):
+                self.worker.step_started_at = step_started_at
             snapshot_sha = self.workspace.snapshot()
             result = self.worker.evaluate_morphism(block, contract)
             match result:
