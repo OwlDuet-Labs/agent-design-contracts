@@ -136,11 +136,19 @@ def test_thrashing_false_when_workspace_changes_even_if_errors_similar() -> None
 
 
 def test_thrashing_true_when_both_signals_fire() -> None:
-    """Identical errors AND identical workspace hashes across 3 turns → fire."""
+    """Identical errors AND identical workspace hashes AND no recent write → fire.
+
+    Phase 8.5.3: this previously asserted the two-signal AND alone fires.
+    The Phase 8.5.3 third signal (turns_since_last_write) is required by
+    contract; this test now passes ``turns_since_last_write=3`` to express
+    the full three-signal AND. The intent is unchanged: when the model is
+    genuinely stuck (identical errors, no workspace change, AND no recent
+    edit attempts), the breaker fires.
+    """
     err = "ImportError: cannot import name X"
     errors = (err, err, err)
     hashes = ("h", "h", "h")
-    assert detect_thrashing(errors, hashes) is True
+    assert detect_thrashing(errors, hashes, turns_since_last_write=3) is True
 
 
 def test_thrashing_backwards_compat_when_hashes_none() -> None:
@@ -180,3 +188,75 @@ def test_thrashing_partial_empty_hash_still_fires_when_others_match() -> None:
     err = "X"
     # Mixed: one empty + two equal → set size 2 → not stagnant.
     assert detect_thrashing((err, err, err), ("h", "", "h")) is False
+
+
+# -----------------------------------------------------------------------------
+# Phase 8.5.3 — third signal: turns_since_last_write
+# adc-harness-runtime-algo-01
+# -----------------------------------------------------------------------------
+
+
+def test_thrashing_does_not_fire_when_recent_write_exists() -> None:
+    """Phase 8.5.3: errors+hashes look thrashy but a write happened within 3 turns.
+
+    If turns_since_last_write is 0, 1, or 2 the breaker MUST hold back —
+    the model just edited the workspace and is verifying the result. The
+    post-write hash sequence and verifier output may coincidentally match
+    a prior turn, but that's productive iteration, not a fixed point.
+    """
+    err = "AssertionError: expected 5 got 4"
+    errors = (err, err, err)
+    hashes = ("h", "h", "h")
+    # All "wrote within the last 3 turns" cases must NOT fire.
+    assert detect_thrashing(errors, hashes, turns_since_last_write=0) is False
+    assert detect_thrashing(errors, hashes, turns_since_last_write=1) is False
+    assert detect_thrashing(errors, hashes, turns_since_last_write=2) is False
+
+
+def test_thrashing_fires_only_after_three_turns_without_write() -> None:
+    """Phase 8.5.3: third signal threshold is exactly 3 turns since the last write.
+
+    With identical errors and identical workspace hashes (signals 1 and 2),
+    the breaker stays silent until three consecutive turns have elapsed
+    without a workspace write — at which point all three signals coincide
+    and the model is genuinely stuck reading-without-editing.
+    """
+    err = "TypeError: unhashable"
+    errors = (err, err, err)
+    hashes = ("z", "z", "z")
+    # Threshold exact: 3 → fires; 4, 5, … → continues to fire.
+    assert detect_thrashing(errors, hashes, turns_since_last_write=3) is True
+    assert detect_thrashing(errors, hashes, turns_since_last_write=4) is True
+    assert detect_thrashing(errors, hashes, turns_since_last_write=10) is True
+
+
+def test_thrashing_backwards_compat_when_turns_since_write_default() -> None:
+    """Default turns_since_last_write=0 preserves Phase 8.5.2 two-signal behavior.
+
+    Callers that have not been updated to track writes (e.g., older
+    integration tests passing only errors+hashes) must keep their
+    pre-Phase-8.5.3 semantics — which under Phase 8.5.2 was: fire iff
+    BOTH errors are similar AND hashes are stagnant. With the new default
+    of 0, the third signal never fires on its own; combined with the
+    legacy two-signal path, the effective behavior matches Phase 8.5.2's
+    contract for a caller that hasn't opted in to the third signal.
+
+    Concretely: the default-arg call shape used by every Phase 8.5.2 test
+    that passed (errors, hashes) without turns_since_last_write must now
+    return False — the third signal blocks a fire that would have
+    happened under 8.5.2. This is the INTENT of the patch: previously
+    over-fired cases now hold back.
+    """
+    err = "ImportError: cannot import name X"
+    errors = (err, err, err)
+    hashes = ("h", "h", "h")
+    # Without turns_since_last_write supplied: defaults to 0 → no fire.
+    # This is a BEHAVIOR CHANGE relative to Phase 8.5.2 — intentional —
+    # because the previous behavior was the v4 over-fire bug we're fixing.
+    assert detect_thrashing(errors, hashes) is False
+    # Explicit 0 confirms the same.
+    assert detect_thrashing(errors, hashes, turns_since_last_write=0) is False
+    # Legacy single-signal path (no hashes at all) STILL returns True —
+    # that route bypasses the third signal entirely.
+    assert detect_thrashing((err, err, err)) is True
+    assert detect_thrashing((err, err, err), None) is True

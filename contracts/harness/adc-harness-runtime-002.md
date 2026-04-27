@@ -45,19 +45,35 @@ The runtime is implemented as four pure modules under `src/adc_harness/`, each c
 ---
 
 ### [Algorithm: detect_thrashing] <adc-harness-runtime-algo-01>
-Trajectory entropy detector. Returns `True` when the worker has produced three near-identical error traces in a row **AND** the workspace content hash has not changed across those three turns — i.e., the worker is generating identical errors *without* changing the code that produces them. This is the actual fixed-point degeneration that warrants `Escalation`.
+Trajectory entropy detector. Returns `True` when the worker has produced three near-identical error traces in a row **AND** the workspace content hash has not changed across those three turns **AND** no write to the workspace has happened in the last three turns — i.e., the worker is generating identical errors *without* changing the code that produces them *and* not even attempting to. This is the actual fixed-point degeneration that warrants `Escalation`.
 
-**Phase 8.5.2 two-signal AND (rationale).** The original single-signal detector (error similarity only) produced false positives when the model was iterating productively but slowly — e.g., editing a SQLAlchemy file 5 different ways, all of which still hit `OperationalError: no such table: tasks`. The error trace was identical because the test ran first and crashed before reaching the new code; the workspace WAS changing (Claude was writing different code each turn). Single-signal thrashing fired and escalated a real-progress run. The two-signal AND requires BOTH error similarity AND workspace stagnation: the first signal says "the world looks the same"; the second says "and you didn't change anything to make it different." Together they are the Phase 8.2.2 amnesia signature, which is the correct fixed-point to escalate.
+**Phase 8.5.2 two-signal AND (rationale).** The original single-signal detector (error similarity only) produced false positives when the model was iterating productively but slowly — e.g., editing a SQLAlchemy file 5 different ways, all of which still hit `OperationalError: no such table: tasks`. The error trace was identical because the test ran first and crashed before reaching the new code; the workspace WAS changing (Claude was writing different code each turn). Single-signal thrashing fired and escalated a real-progress run. The two-signal AND requires BOTH error similarity AND workspace stagnation: the first signal says "the world looks the same"; the second says "and you didn't change anything to make it different."
+
+**Phase 8.5.3 third signal — turns_since_last_write (rationale).** Two-signal AND alone over-fires on **productive verification loops**. Concrete example from the Phase 8.5 v4 sweep, block `03_edge_cases_and_errors`:
+
+- Turn 0: `cat app.py && ls tests/ && cat tests/test_*.py` — pure read, exit 0, no write.
+- Turn 1: `cat -n app.py` — pure read, exit 0, no write.
+- Turn 2: `cat app.py | head -5 && wc -l app.py` — pure read, exit 0.
+
+All three turns are the model **inspecting the workspace before deciding what to edit**. Errors are identical (verifier produced empty/repeated output because Claude hadn't started editing yet). Workspace is identical (no writes). Two-signal AND fires; the breaker escalates a healthy "still planning" loop and the entire task fails on a false positive.
+
+The third signal `turns_since_last_write` distinguishes verification from thrashing:
+
+- **Inspection-then-edit:** as soon as the model writes, the counter resets. Only sustained read-only spinning (counter ≥ 3) crosses the threshold.
+- **1 write + 2 verification (`pytest`) runs:** counter ends at 2 → breaker holds back. Verification doesn't count as stagnation.
+- **3 read/inspect turns in a row, no write attempts, identical errors, no workspace change:** counter ≥ 3 → all three signals fire → escalation is correct (Claude is genuinely stuck planning).
 
 **Inputs:**
 - `recent_errors: tuple[str, ...]` — Most recent error traces; only the last 3 are inspected.
 - `recent_workspace_hashes: tuple[str, ...] | None` — Most recent workspace content hashes per turn (one hash per turn captured AFTER tool dispatch + verification). Only the last 3 are inspected. Empty strings indicate "unable to compute" and are treated as unknown (do not contribute to stagnation). When `None` (legacy single-signal call shape), the algorithm degrades to error-similarity-only — preserving backwards compatibility with pre-8.5.2 callers and tests.
+- `turns_since_last_write: int` (default `0`) — Phase 8.5.3 third signal. The number of consecutive turns since the worker last produced a write to the workspace, as tracked by `MorphismEvaluator`. Default `0` is the most permissive value (the third signal cannot fire) — preserves Phase-8.5.2 two-signal behavior for callers not yet updated to track writes.
 
 **Algorithm:**
 ```
 def detect_thrashing(
     recent_errors: tuple[str, ...],
     recent_workspace_hashes: tuple[str, ...] | None = None,
+    turns_since_last_write: int = 0,
 ) -> bool:
   if len(recent_errors) < 3:
     return False
@@ -75,7 +91,12 @@ def detect_thrashing(
   last3_hashes = recent_workspace_hashes[-3:]
   if not any(last3_hashes):  # all empty → unknown → conservative False
     return False
-  return len(set(last3_hashes)) == 1
+  if len(set(last3_hashes)) != 1:
+    return False
+  # Phase 8.5.3 third signal — verification turns don't count as stagnation.
+  if turns_since_last_write < 3:
+    return False
+  return True
 ```
 
 Where `ratio(a, b) = 1 - levenshtein(a, b) / max(len(a), len(b))`.
@@ -84,16 +105,19 @@ Where `ratio(a, b) = 1 - levenshtein(a, b) / max(len(a), len(b))`.
 
 **Workspace hash mechanism.** Computed by `[Tool: WorkspaceManager] <adc-harness-core-tool-03>`'s sibling `compute_workspace_hash(repo_root, sandbox)` — wraps `git stash create -u` (factors in untracked changes, no side effects) and falls back to the HEAD SHA when the tree is clean. Two successive calls between which no file changed return the same SHA; any net write yields a different SHA. Failure returns `""` (treated as unknown by the detector).
 
+**`turns_since_last_write` bookkeeping** (in `MorphismEvaluator._evaluate`): captured pre-block as the baseline workspace hash. Each turn after the post-state hash is computed: if non-empty current and prior hashes differ → reset counter to 0 (write happened); if equal → increment (no write); if either hash is empty → leave counter unchanged (observability gap, conservative).
+
 **Edge Cases:**
 - Fewer than 3 errors → `False` (insufficient evidence).
 - Fewer than 3 hashes when caller passes a non-`None` tuple → `False` (insufficient stagnation evidence).
 - All three recorded hashes empty → `False` (compute_workspace_hash failed; degrade conservatively rather than fire on missing observability).
+- `turns_since_last_write < 3` → `False` (verification loop, not thrashing).
 - Empty error strings → treated as identical (ratio = 1.0); 3 empty errors in a row implies the success_command silently succeeded and was misclassified — caller MUST audit.
 
-**Companion event.** `MorphismEvaluator` emits a `WorkspaceUnchanged` `TraceEvent` (see `adc-harness-tracing-007.md` `[DataModel: TraceEvent]`) whenever consecutive turns produce identical workspace hashes. This surfaces the stagnation signal independently of the breaker firing — useful when error traces vary but the workspace is stagnant (the breaker holds back; the trace records the half-signal for analysis).
+**Companion event.** `MorphismEvaluator` emits a `WorkspaceUnchanged` `TraceEvent` (see `adc-harness-tracing-007.md` `[DataModel: TraceEvent]`) whenever consecutive turns produce identical workspace hashes. The event carries `turns_since_write` so a benchmark consumer can see all three signals independent of the breaker firing — useful when error traces vary or the model is in a verification loop (the breaker holds back; the trace records the partial signals for analysis).
 
 **Parity:**
-- **Implementation Scope:** `src/adc_harness/circuit_breakers.py::detect_thrashing`, `src/adc_harness/state.py::compute_workspace_hash`, `src/adc_harness/worker.py` (loop wiring + `WorkspaceUnchanged` emission)
+- **Implementation Scope:** `src/adc_harness/circuit_breakers.py::detect_thrashing`, `src/adc_harness/state.py::compute_workspace_hash`, `src/adc_harness/worker.py` (loop wiring + `turns_since_last_write` bookkeeping + `WorkspaceUnchanged` emission)
 - **Tests:**
   - `tests/test_breakers.py::test_thrashing_detected_on_identical_errors`
   - `tests/test_breakers.py::test_no_thrashing_below_threshold`
@@ -102,9 +126,15 @@ Where `ratio(a, b) = 1 - levenshtein(a, b) / max(len(a), len(b))`.
   - `tests/test_breakers.py::test_thrashing_false_when_workspace_changes_even_if_errors_similar`
   - `tests/test_breakers.py::test_thrashing_true_when_both_signals_fire`
   - `tests/test_breakers.py::test_thrashing_backwards_compat_when_hashes_none`
+  - `tests/test_breakers.py::test_thrashing_does_not_fire_when_recent_write_exists`
+  - `tests/test_breakers.py::test_thrashing_fires_only_after_three_turns_without_write`
+  - `tests/test_breakers.py::test_thrashing_backwards_compat_when_turns_since_write_default`
   - `tests/test_state.py::test_compute_workspace_hash_changes_on_file_write`
   - `tests/test_state.py::test_compute_workspace_hash_stable_when_unchanged`
   - `tests/test_worker.py::test_evaluator_passes_workspace_hashes_to_thrashing_detector`
+  - `tests/test_worker.py::test_worker_tracks_turns_since_write_per_block`
+  - `tests/test_worker.py::test_turns_since_write_resets_on_workspace_change`
+  - `tests/test_worker.py::test_turns_since_write_increments_on_unchanged_workspace`
 
 ### [Tool: yield_to_architect] <adc-harness-runtime-tool-01>
 A tool exposed to the LLM worker that lets it explicitly emit the `Escalation` Coproduct variant. When the model recognizes the task is under-specified or out-of-scope, calling this tool is the typed alternative to looping on bad attempts. The tool name retains the legacy `_to_architect` suffix; the actual recipient of the escalation is the `HarnessManager` agent (see `adc-harness-manager-004.md`), which triages the reason and either mutates the contract or surfaces to a human.

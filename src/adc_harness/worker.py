@@ -381,6 +381,20 @@ class MorphismEvaluator:
         # An empty hash signals "unable to compute" and is treated as
         # "unknown" — it does not contribute to the stagnation signal.
         recent_workspace_hashes: list[str] = []
+        # Phase 8.5.3: track consecutive turns since the worker last wrote to
+        # the workspace. Reset to 0 on any turn whose post-state hash differs
+        # from the prior post-state hash (a write occurred). Increment on any
+        # turn whose post-state hash equals the prior (no write — pure
+        # read/verify). The initial baseline is the pre-block workspace hash;
+        # turn 0 compares its post-state to that baseline. Empty hashes
+        # (compute failure) leave the counter unchanged — we lack evidence
+        # to claim either way. This is the third signal for detect_thrashing
+        # that prevents false-positive escalation on productive verification
+        # loops (3 reads in a row != thrashing if interleaved with edits).
+        turns_since_last_write: int = 0
+        baseline_workspace_hash: str = compute_workspace_hash(
+            self.workspace.repo_root, self.sandbox
+        )
 
         for turn in range(self.max_turns):
             turn_started_at = time.time()
@@ -519,13 +533,33 @@ class MorphismEvaluator:
             ws_hash = compute_workspace_hash(
                 self.workspace.repo_root, self.sandbox
             )
+            # Phase 8.5.3: maintain turns_since_last_write. Compare this
+            # turn's post-state hash to the prior post-state hash (or the
+            # pre-block baseline on turn 0). A change means a write happened
+            # this turn → reset to 0. No change means no write → increment.
+            # Empty hash on either side = "unknown"; leave counter untouched
+            # rather than misclassify as a write or a non-write.
+            prior_hash = (
+                recent_workspace_hashes[-1]
+                if recent_workspace_hashes
+                else baseline_workspace_hash
+            )
+            if ws_hash and prior_hash:
+                if ws_hash != prior_hash:
+                    turns_since_last_write = 0
+                else:
+                    turns_since_last_write += 1
+            # else: at least one hash is empty — observability degraded;
+            # leave counter at its current value (conservative).
             recent_workspace_hashes.append(ws_hash)
             # Emit WorkspaceUnchanged when consecutive turns produce
             # identical hashes — observability-only signal independent of
             # whether the breaker ultimately fires. The check requires
             # at least 2 recorded hashes (this turn + prior); if the prior
             # is empty (compute failure) we skip emission rather than emit
-            # a misleading "unchanged" event.
+            # a misleading "unchanged" event. The event also carries the
+            # current ``turns_since_write`` so a benchmark consumer can see
+            # the third signal independent of the breaker firing.
             if (
                 len(recent_workspace_hashes) >= 2
                 and ws_hash
@@ -536,11 +570,14 @@ class MorphismEvaluator:
                         block_id=block.step_id,
                         turn_index=turn,
                         workspace_hash=ws_hash,
+                        turns_since_write=turns_since_last_write,
                         wallclock_iso=_iso_now(),
                     )
                 )
             if detect_thrashing(
-                tuple(recent_errors), tuple(recent_workspace_hashes)
+                tuple(recent_errors),
+                tuple(recent_workspace_hashes),
+                turns_since_last_write=turns_since_last_write,
             ):
                 self.tracer.emit(
                     ThrashingDetected(

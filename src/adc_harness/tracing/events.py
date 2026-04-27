@@ -180,11 +180,22 @@ class WorkspaceUnchanged:
     workspace-stagnation half is true regardless of whether the breaker
     ultimately fires (e.g., when error traces vary, the breaker holds back
     but the trace still records that the worker stopped writing files).
+
+    Phase 8.5.3 adds ``turns_since_write`` — the third signal feeding the
+    detector. When the breaker holds back because ``turns_since_write < 3``
+    (the model is in a verification loop, not thrashing), this field is the
+    evidence. ``0`` means the model just wrote on the current turn (so the
+    "unchanged" event records a fluke — the post-write hash happened to
+    match a prior state). ``>=3`` means three consecutive read-only turns,
+    which combined with the other two signals fires the breaker. Default
+    ``0`` keeps the field optional for any external replay tool that
+    constructs events without the new metadata.
     """
 
     block_id: str = ""
     turn_index: int = 0
     workspace_hash: str = ""
+    turns_since_write: int = 0
     event_type: str = "workspace_unchanged"
     event_schema_version: str = "1.0"
     wallclock_iso: str = ""

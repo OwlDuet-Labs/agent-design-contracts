@@ -65,25 +65,43 @@ def _ratio(a: str, b: str) -> float:
 def detect_thrashing(
     recent_errors: tuple[str, ...],
     recent_workspace_hashes: tuple[str, ...] | None = None,
+    turns_since_last_write: int = 0,
 ) -> bool:
-    """Return ``True`` iff the last three turns show BOTH error similarity AND workspace stagnation.
+    """Return ``True`` iff the last three turns show error similarity, workspace stagnation, AND no recent writes.
 
-    Phase 8.5.2 two-signal AND:
+    Phase 8.5.3 three-signal AND (extends Phase 8.5.2):
 
     1. **Error similarity** (existing): pairwise Levenshtein-derived similarity
        of the last 3 error traces is > 0.85.
-    2. **Workspace stagnation** (new): the last 3 workspace content hashes are
-       all equal — i.e., the worker's tool calls produced no NET file change
-       across those turns.
+    2. **Workspace stagnation** (existing): the last 3 workspace content hashes
+       are all equal — i.e., the worker's tool calls produced no NET file
+       change across those turns.
+    3. **No recent writes** (new): the worker has not written to the workspace
+       for at least 3 consecutive turns (``turns_since_last_write >= 3``).
 
-    Both signals must fire to declare thrashing. Rationale: identical error
-    text alone is noisy when the model is doing real work that just isn't
-    enough to escape the failure category (e.g., editing the same SQLAlchemy
-    file 5 different ways, all of which still hit ``no such table: tasks``).
-    Workspace stagnation alone is also noisy — sometimes the model is reading
-    files for context. Both together = "no progress and no change," the
-    Phase 8.2.2 amnesia signature, which is the actual fixed-point we want
-    to escalate.
+    All three signals must fire to declare thrashing. Rationale for adding
+    signal 3: signals 1+2 alone over-fire on **productive verification loops**.
+    Concrete example from the Phase 8.5 v4 sweep (block ``03_edge_cases``):
+
+    - Turn 0: ``cat app.py && ls tests/`` — pure read, exit 0, no write.
+    - Turn 1: ``cat -n app.py``               — pure read, exit 0, no write.
+    - Turn 2: ``cat app.py | head -5 && wc -l app.py`` — pure read, exit 0.
+
+    All three turns are the model **inspecting the workspace before deciding
+    what to edit** — the verifier produced empty/identical outputs because
+    Claude hadn't gotten to the edit yet. Signals 1+2 fire (errors identical,
+    workspace identical) and the breaker escalates a perfectly healthy
+    "still planning" loop. The full task fails on a false positive.
+
+    Adding signal 3 distinguishes these:
+
+    - Inspection-then-edit: 3 reads → ``turns_since_last_write == 3`` only if
+      no edit happens. As soon as the model writes, the counter resets.
+    - 1 write + 2 verification (``pytest``) runs: ``turns_since_last_write == 2``
+      → breaker holds back. Verification doesn't count as stagnation.
+    - 3 read/inspect turns in a row with no write attempts AND identical
+      errors AND no workspace change: that IS thrashing on
+      "I-don't-know-what-to-do" — escalation is correct.
 
     Fewer than three error samples → ``False`` (insufficient evidence).
 
@@ -91,12 +109,21 @@ def detect_thrashing(
     (the legacy single-signal call shape used by every pre-Phase-8.5.2 test),
     the algorithm falls back to error-similarity-only — so existing tests and
     callers that haven't been updated to pass workspace hashes keep their
-    semantics. New production call-sites (``MorphismEvaluator``) MUST pass
-    both arguments.
+    semantics. ``turns_since_last_write`` defaults to ``0``, which means
+    "no information about writes" — preserving Phase-8.5.2 two-signal
+    behavior for any caller that passes workspace_hashes but not the new
+    arg. New production call-sites (``MorphismEvaluator``) MUST pass all
+    three arguments.
+
+    **Why default 0 (not -1 or None) for the new arg.** ``0`` means "the
+    last write was on the current turn" in the worker's bookkeeping — the
+    most permissive value, which preserves the prior two-signal behavior
+    (the third signal can never fire on default 0). Any caller that
+    intentionally wants the three-signal path must supply a value ≥3.
 
     Three empty strings → ratio 1.0 across the board → still ``True`` only if
-    workspace stagnation is also detected (or in legacy mode where stagnation
-    is not checked); per contract the caller is responsible for auditing this.
+    workspace stagnation is also detected AND turns_since_write is ≥3 (or in
+    legacy mode where signals 2 and 3 are not checked).
     """
     if len(recent_errors) < 3:
         return False
@@ -110,7 +137,7 @@ def detect_thrashing(
     # on error signal alone, preserving the original single-signal contract.
     if recent_workspace_hashes is None:
         return True
-    # Two-signal AND: workspace stagnation requires the last 3 hashes all
+    # Two-signal layer: workspace stagnation requires the last 3 hashes all
     # equal. Fewer than 3 hashes means we don't have evidence of stagnation
     # yet — degrade to "no thrashing" rather than fire on partial signal.
     if len(recent_workspace_hashes) < 3:
@@ -124,7 +151,16 @@ def detect_thrashing(
     if not non_empty:
         return False
     workspace_stagnant = len(set(last3_hashes)) == 1
-    return workspace_stagnant
+    if not workspace_stagnant:
+        return False
+    # Phase 8.5.3 third signal: no writes in the last 3 turns. A write within
+    # the last 3 turns is evidence of productive verification (the model wrote
+    # something then is checking it) — even if the post-write hash matches and
+    # error text matches, that's not thrashing. Default 0 → permissive
+    # (preserves Phase-8.5.2 two-signal behavior for callers not yet updated).
+    if turns_since_last_write < 3:
+        return False
+    return True
 
 
 # ADC-IMPLEMENTS: adc-harness-runtime-tool-01

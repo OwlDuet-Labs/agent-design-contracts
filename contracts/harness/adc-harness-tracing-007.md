@@ -179,12 +179,13 @@ TraceEvent = Union[
 - `from_sha: str` — Pre-rollback HEAD SHA (the dirty/failed state); defaults to `""`
 - `to_sha: str` — Target SHA (the snapshot taken at iteration start); defaults to `""`
 
-**Variant: `WorkspaceUnchanged`** *(Phase 8.5.2 addition)*
+**Variant: `WorkspaceUnchanged`** *(Phase 8.5.2 addition; `turns_since_write` added in Phase 8.5.3)*
 - `block_id: str` — Step ID where consecutive turns produced an unchanged workspace; defaults to `""`
 - `turn_index: int` — Turn index at which the unchanged hash was observed (i.e., the second turn in the unchanged pair); defaults to `0`
 - `workspace_hash: str` — The shared content hash across the consecutive turns (typically a `git stash create -u` output SHA, or HEAD SHA when the tree is clean); defaults to `""`
+- `turns_since_write: int` — Phase 8.5.3 third signal feeding `detect_thrashing`. The number of consecutive turns since the worker last wrote to the workspace, as observed at this `turn_index`. `0` means the model just wrote on the current turn (the unchanged event records a coincidental hash match); `>=3` means three consecutive read-only turns and is the value that combined with signals 1 and 2 fires the breaker. Defaults to `0`.
 
-Emitted by `MorphismEvaluator` whenever two adjacent turns produce identical hashes from `[Tool: WorkspaceManager] <adc-harness-core-tool-03>`'s `compute_workspace_hash`. Companion to `[Algorithm: detect_thrashing] <adc-harness-runtime-algo-01>`'s two-signal AND: this event surfaces the workspace-stagnation half independently of whether the breaker fires (the breaker also requires error-trace similarity). When error traces vary but the workspace is stagnant, the breaker correctly holds back and this event records the half-signal for analysis.
+Emitted by `MorphismEvaluator` whenever two adjacent turns produce identical hashes from `[Tool: WorkspaceManager] <adc-harness-core-tool-03>`'s `compute_workspace_hash`. Companion to `[Algorithm: detect_thrashing] <adc-harness-runtime-algo-01>`'s three-signal AND: this event surfaces the workspace-stagnation and write-counter halves independently of whether the breaker fires (the breaker also requires error-trace similarity). When error traces vary OR the model is in a verification loop (`turns_since_write < 3`), the breaker correctly holds back and this event records the partial signals for analysis.
 
 **Variant: `LLMUsage`** — see `[DataModel: LLMUsage] <adc-harness-tracing-dm-02>` for the full field list. This is the benchmark-critical event.
 

@@ -506,7 +506,7 @@ def test_evaluator_passes_workspace_hashes_to_thrashing_detector(
 
     real_detector = worker_mod.detect_thrashing
 
-    def _spy(errors, hashes=None):
+    def _spy(errors, hashes=None, *, turns_since_last_write: int = 0):
         captured_calls.append((tuple(errors), None if hashes is None else tuple(hashes)))
         # Always return False so the loop runs to completion → easier to
         # assert N captures rather than racing the breaker.
@@ -544,3 +544,144 @@ def test_evaluator_passes_workspace_hashes_to_thrashing_detector(
     assert all(h for h in last_hashes), (
         f"all captured hashes must be non-empty; got {last_hashes!r}"
     )
+
+
+# -----------------------------------------------------------------------------
+# Phase 8.5.3 — third signal: turns_since_last_write bookkeeping in the worker
+# adc-harness-runtime-algo-01
+# -----------------------------------------------------------------------------
+
+
+def _spy_thrashing_capture(monkeypatch, captured: list) -> None:
+    """Install a detect_thrashing spy that records (errors, hashes, kwargs) per call.
+
+    Always returns False so the loop runs to completion. The kwargs dict
+    captures ``turns_since_last_write`` whenever the worker passes it (the
+    Phase 8.5.3 contract — production callers MUST pass it as a kwarg).
+    """
+    import src.adc_harness.worker as worker_mod
+
+    def _spy(errors, hashes=None, *, turns_since_last_write: int = 0):
+        captured.append(
+            (
+                tuple(errors),
+                None if hashes is None else tuple(hashes),
+                {"turns_since_last_write": turns_since_last_write},
+            )
+        )
+        return False
+
+    monkeypatch.setattr(worker_mod, "detect_thrashing", _spy)
+
+
+def test_worker_tracks_turns_since_write_per_block(tmp_path, monkeypatch) -> None:
+    """Worker MUST forward ``turns_since_last_write`` to detect_thrashing each turn.
+
+    Phase 8.5.3 contract: the third positional/kwarg signal is supplied
+    on every detector call from production. Default 0 from the breaker
+    is not enough — the worker has to compute and pass it so the
+    breaker can use the third-signal path.
+    """
+    captured: list = []
+    _spy_thrashing_capture(monkeypatch, captured)
+
+    # 4 plain LLM responses, no tool calls → no writes ever.
+    responses = [LLMResponse(summary=f"turn-{i}") for i in range(4)]
+    client = _ScriptedClient(responses)
+    evaluator = _make_evaluator(tmp_path, client, max_turns=4)
+    cmd = (
+        'sh -c \'python3 -c "import random; print(random.randrange(10**12))"; '
+        "exit 1'"
+    )
+    evaluator.evaluate_morphism(_step("turns_since_write_basic", cmd), _contract())
+
+    # Detector called 4 times — once per failing turn.
+    assert len(captured) == 4
+    for _errors, _hashes, kwargs in captured:
+        assert "turns_since_last_write" in kwargs, (
+            "worker MUST pass turns_since_last_write as a keyword arg"
+        )
+        assert isinstance(kwargs["turns_since_last_write"], int)
+        assert kwargs["turns_since_last_write"] >= 0
+
+
+def test_turns_since_write_increments_on_unchanged_workspace(
+    tmp_path, monkeypatch
+) -> None:
+    """No tool calls → no writes → counter monotonically increases.
+
+    With LLMResponse carrying no tool_calls every turn, the worker dispatches
+    nothing into the sandbox. The verifier still runs (and fails), but
+    verification is not a write. So the post-state hash equals the prior
+    post-state hash every turn, and ``turns_since_last_write`` increments
+    by 1 each iteration (1, 2, 3, 4 across 4 turns).
+    """
+    captured: list = []
+    _spy_thrashing_capture(monkeypatch, captured)
+
+    responses = [LLMResponse(summary=f"turn-{i}") for i in range(4)]
+    client = _ScriptedClient(responses)
+    evaluator = _make_evaluator(tmp_path, client, max_turns=4)
+    cmd = "sh -c 'echo same-output-each-turn; exit 1'"
+    evaluator.evaluate_morphism(
+        _step("turns_since_write_increments", cmd), _contract()
+    )
+
+    assert len(captured) == 4
+    counters = [k["turns_since_last_write"] for _e, _h, k in captured]
+    # Each successive turn should be at least as large as the prior — strictly
+    # monotonic when the workspace really doesn't change. Allow >= rather than
+    # strict > to handle the edge where compute_workspace_hash returns "" once
+    # (degraded observability leaves the counter unchanged that turn).
+    for i in range(1, len(counters)):
+        assert counters[i] >= counters[i - 1], (
+            f"counter must not decrease without a write; got {counters}"
+        )
+    # The strong claim: by turn 4 we should have seen the counter reach a
+    # value of at least 3 (three consecutive non-write turns observed).
+    assert max(counters) >= 3, (
+        f"expected counter to reach >=3 across 4 read-only turns; got {counters}"
+    )
+
+
+def test_turns_since_write_resets_on_workspace_change(tmp_path, monkeypatch) -> None:
+    """A tool call that writes a file → counter resets to 0 on that turn.
+
+    Setup: turn 0 has a tool_call that writes a new file. Turns 1-3 have
+    no tool calls. The captured ``turns_since_last_write`` series MUST
+    show the value at turn 0's detector call equal to 0 (write happened
+    this turn), and then increase across turns 1, 2, 3.
+    """
+    captured: list = []
+    _spy_thrashing_capture(monkeypatch, captured)
+
+    # Turn 0: write a file. Turns 1-3: no tool calls.
+    write_call = ToolCall(
+        name="run_bash",
+        arguments={"command": "echo phase-8-5-3 > newfile.txt"},
+    )
+    responses = [
+        LLMResponse(summary="turn-0", tool_calls=(write_call,)),
+        LLMResponse(summary="turn-1"),
+        LLMResponse(summary="turn-2"),
+        LLMResponse(summary="turn-3"),
+    ]
+    client = _ScriptedClient(responses)
+    evaluator = _make_evaluator(tmp_path, client, max_turns=4)
+    # The success_command must keep failing so we get 4 detector calls.
+    cmd = "sh -c 'echo identical; exit 1'"
+    evaluator.evaluate_morphism(
+        _step("turns_since_write_resets", cmd), _contract()
+    )
+
+    # 4 turns → 4 detector calls.
+    assert len(captured) == 4
+    counters = [k["turns_since_last_write"] for _e, _h, k in captured]
+    # Turn 0 wrote → that turn's detector call sees counter == 0 (just wrote).
+    assert counters[0] == 0, (
+        f"turn 0 wrote; counter must be 0 at the detector call; got {counters}"
+    )
+    # Turns 1-3 didn't write → counter must increase from there.
+    assert counters[1] >= 1, f"turn 1 (no write) expected >=1; got {counters}"
+    assert counters[2] >= 2, f"turn 2 (no write) expected >=2; got {counters}"
+    assert counters[3] >= 3, f"turn 3 (no write) expected >=3; got {counters}"
