@@ -79,12 +79,14 @@ def test_dispatcher_routes_routine_command_intent(captured_handoffs) -> None:
 
 # adc-harness-dispatcher-agent-01: Dispatcher routes Novel → harness_manager (novel)
 def test_dispatcher_routes_novel_command_intent(captured_handoffs, tmp_path) -> None:
+    """Phase 8.5.7: NovelCommand → NewContract; mode label remains 'novel'."""
     record = dispatch(
         "build a new Stripe webhook feature",
         (),
         working_directory=str(tmp_path),
     )
-    assert record.intent_variant == "NovelCommand"
+    # NewContract is the canonical name; NovelCommand is the deprecated alias.
+    assert record.intent_variant == "NewContract"
     assert record.target == "harness_manager"
     target, instructions = captured_handoffs[0]
     assert target == "harness_manager"

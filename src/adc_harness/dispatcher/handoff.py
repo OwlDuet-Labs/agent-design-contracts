@@ -22,7 +22,14 @@ from .intents import RoutedIntent
 
 
 _VALID_TARGETS: frozenset[str] = frozenset({"analyst", "harness_manager"})
-_VALID_MANAGER_MODES: frozenset[str] = frozenset({"routine", "novel"})
+# Phase 8.5.7: HarnessManager now supports four modes:
+# - "routine"  → execute existing contract verbatim (cheap-tier)
+# - "novel"    → draft a brand-new contract via contract_writer (planner-tier)
+# - "refine"   → modify existing contract via refiner (cheap-tier)
+# - "refactor" → temp-contract-driven refactor via refactorer (mixed-tier)
+_VALID_MANAGER_MODES: frozenset[str] = frozenset(
+    {"routine", "novel", "refine", "refactor"}
+)
 
 
 class HandoffTargetError(ValueError):
@@ -115,7 +122,13 @@ def build_instructions_for(intent: RoutedIntent) -> tuple[str, dict[str, Any]]:
     Exhaustive ``match`` — every variant emits a payload. Missing variants
     are caught by ``[Tool: MatchExhaustivenessChecker] <adc-harness-runtime-tool-03>``.
     """
-    from .intents import NovelCommand, Query, RoutineCommand  # local import to avoid cycle
+    from .intents import (  # local import to avoid cycle
+        NewContract,
+        Query,
+        RefactorIntoExisting,
+        RefineContract,
+        RoutineCommand,
+    )
 
     match intent:
         case Query(prompt=p, read_paths=paths, rationale=r):
@@ -127,11 +140,25 @@ def build_instructions_for(intent: RoutedIntent) -> tuple[str, dict[str, Any]]:
                 "target_contract_id": cid,
                 "rationale": r,
             }
-        case NovelCommand(prompt=p, working_directory=wd, rationale=r):
+        case NewContract(prompt=p, working_directory=wd, rationale=r):
             return "harness_manager", {
                 "mode": "novel",
                 "prompt": p,
                 "working_directory": wd,
+                "rationale": r,
+            }
+        case RefineContract(prompt=p, target_contract_id=cid, rationale=r):
+            return "harness_manager", {
+                "mode": "refine",
+                "prompt": p,
+                "target_contract_id": cid,
+                "rationale": r,
+            }
+        case RefactorIntoExisting(prompt=p, target_modules=mods, rationale=r):
+            return "harness_manager", {
+                "mode": "refactor",
+                "prompt": p,
+                "target_modules": list(mods),
                 "rationale": r,
             }
         case _:

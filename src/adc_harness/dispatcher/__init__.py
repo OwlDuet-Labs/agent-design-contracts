@@ -2,7 +2,7 @@
 
 Implements the runtime-agnostic pieces of ``adc-harness-dispatcher-005.md``:
 
-- ``intents``        — RoutedIntent Coproduct (Query | RoutineCommand | NovelCommand)
+- ``intents``        — RoutedIntent Coproduct (Query | RoutineCommand | NewContract | RefineContract | RefactorIntoExisting)
 - ``classify``       — Pattern-first intent classifier
 - ``handoff``        — Synchronous control-transfer primitive
 - ``discovery``      — list_adc_contracts utility
@@ -33,7 +33,21 @@ from .handoff import (
     handoff_to_agent,
     register_adapter_handoff,
 )
-from .intents import NovelCommand, Query, RoutedIntent, RoutineCommand
+from .intents import (
+    NewContract,
+    NovelCommand,  # deprecated alias for NewContract — kept for back-compat
+    Query,
+    RefactorIntoExisting,
+    RefineContract,
+    RoutedIntent,
+    RoutineCommand,
+)
+from .llm_classifier import (
+    DISPATCHER_SYSTEM_PROMPT,
+    LLMDispatcher,
+    ROUTE_TO_AGENT_SCHEMA,
+    build_haiku_dispatcher_system_block,
+)
 from .readonly_bash import DEFAULT_ALLOWLIST, DEFAULT_ENV_VAR_ALLOWLIST
 
 
@@ -80,18 +94,25 @@ __all__ = [
     "ContractListing",
     "DEFAULT_ALLOWLIST",
     "DEFAULT_ENV_VAR_ALLOWLIST",
+    "DISPATCHER_SYSTEM_PROMPT",
     "DispatchRecord",
     "DispatcherSession",
     "DispatcherToolRegistrationError",
     "HandoffInstructionsError",
     "HandoffTargetError",
+    "LLMDispatcher",
     "MUTATION_TOOLS",
+    "NewContract",
     "NovelCommand",
     "Query",
+    "ROUTE_TO_AGENT_SCHEMA",
     "ReadOnlyBashRejection",
+    "RefactorIntoExisting",
+    "RefineContract",
     "RoutedIntent",
     "RoutineCommand",
     "ValidationOutcome",
+    "build_haiku_dispatcher_system_block",
     "build_instructions_for",
     "classify_intent",
     "construct_dispatcher_session",

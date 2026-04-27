@@ -33,7 +33,17 @@ class ExhaustivenessViolation:
 # Default registry covers the harness Coproducts known at design time.
 DEFAULT_VARIANT_REGISTRY: dict[str, tuple[str, ...]] = {
     "ComputationResult": ("ProofSuccess", "TypeMismatch", "Escalation"),
-    "RoutedIntent": ("Query", "RoutineCommand", "NovelCommand"),
+    # Phase 8.5.7: expanded from 3 → 5 variants. ``NovelCommand`` is a
+    # deprecated alias of ``NewContract`` (same class); the registry tracks
+    # the canonical names. ``case NovelCommand():`` arms in old code still
+    # satisfy exhaustiveness because the runtime type IS ``NewContract``.
+    "RoutedIntent": (
+        "Query",
+        "RoutineCommand",
+        "NewContract",
+        "RefineContract",
+        "RefactorIntoExisting",
+    ),
     "IndexLookupResult": ("IndexHit", "IndexMiss", "IndexStale"),
     "ManagerComputationResult": (
         "ProofSuccess",

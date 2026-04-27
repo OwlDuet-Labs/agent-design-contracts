@@ -29,7 +29,7 @@ import re
 from typing import Iterable
 
 from .discovery import ContractListing
-from .intents import NovelCommand, Query, RoutedIntent, RoutineCommand
+from .intents import NewContract, Query, RoutedIntent, RoutineCommand
 
 
 # Compiled, case-insensitive keyword regexes (substring/phrase form).
@@ -186,9 +186,17 @@ def classify_intent(
         )
 
     # 3. Routine+Novel overlap → Novel wins (drafting is reversible).
+    # NOTE: ``NewContract`` is the renamed variant; ``NovelCommand`` is a
+    # deprecated alias that still resolves to this same class. The rule-based
+    # classifier intentionally does NOT distinguish RefineContract or
+    # RefactorIntoExisting — those require model judgment over the prompt
+    # context (e.g., "refactor X" could mean update an existing module or
+    # extract a new abstraction). The LLMDispatcher (Phase 8.5.7) handles
+    # the full 5-way classification; this rule-based classifier is the
+    # fail-closed fallback.
     if novel_label:
         wd = working_directory or os.getcwd()
-        return NovelCommand(
+        return NewContract(
             prompt=prompt,
             working_directory=wd,
             rationale=f"matched novel keyword: {novel_label}",

@@ -74,11 +74,19 @@ flowchart TD
 ---
 
 ### [DataModel: RoutedIntent] <adc-harness-dispatcher-dm-01>
-The Coproduct emitted by `[Algorithm: IntentClassification] <adc-harness-dispatcher-algo-01>`. Bounds every classification result to one of three statically-known shapes, mirroring the `ComputationResult` discipline at the agent layer.
+The Coproduct emitted by `[Algorithm: IntentClassification] <adc-harness-dispatcher-algo-01>`. Bounds every classification result to one of five statically-known shapes, mirroring the `ComputationResult` discipline at the agent layer.
 
 ```python
-RoutedIntent = Union[Query, RoutineCommand, NovelCommand]
+RoutedIntent = Union[
+    Query,
+    RoutineCommand,
+    NewContract,
+    RefineContract,
+    RefactorIntoExisting,
+]
 ```
+
+**Phase 8.5.7 expansion.** The original three-variant Coproduct (`Query | RoutineCommand | NovelCommand`) conflated three structurally distinct command shapes inside `NovelCommand`: drafting a brand-new contract (planner-tier work), refining an existing contract (cheaper-tier work), and refactoring across existing modules (mixed-tier work, requires temp coordination contract). Routing all three to `contract_writer` at planner-tier wasted dollars on tasks that should have been routed to cheaper agents. The expanded Coproduct splits these into three explicit variants. `NovelCommand` is preserved as a deprecated alias of `NewContract` for back-compat (same class; `isinstance` and `case NovelCommand():` arms continue to work).
 
 **Variant: `Query`**
 - `prompt: str` — Verbatim user prompt to forward to the Analyst (defaults to "")
@@ -90,18 +98,35 @@ RoutedIntent = Union[Query, RoutineCommand, NovelCommand]
 - `target_contract_id: str` — The ADC `contract_id` the dispatcher resolved from the prompt (e.g., `"adc-harness-runtime-002"`); empty string means the manager must list-and-disambiguate (defaults to "")
 - `rationale: str` — One-line explanation (defaults to "")
 
-**Variant: `NovelCommand`**
+**Variant: `NewContract`** *(was `NovelCommand` pre-Phase-8.5.7; alias preserved)*
 - `prompt: str` — Verbatim user prompt (defaults to "")
 - `working_directory: str` — Absolute path to the project root; the manager will draft contracts under `contracts/` here (defaults to "")
 - `rationale: str` — One-line explanation (defaults to "")
+- **Required field for LLM dispatcher:** `working_directory` (LLM tool-schema enforcement)
 
-**Functional Design Note:** All three variants are `@dataclass(frozen=True, slots=True)`. Defaults eliminate Optional. Consumers MUST dispatch via `match/case` and MUST cover all three variants — `case _:` fallthrough that does not raise is forbidden, mirroring `[Constraint: Coproducts Only] <adc-harness-core-constraint-03>`.
+**Variant: `RefineContract`** *(new in Phase 8.5.7)*
+- `prompt: str` — Verbatim user prompt (defaults to "")
+- `target_contract_id: str` — The ADC `contract_id` being refined; MUST be non-empty when constructed by the dispatcher (defaults to "")
+- `rationale: str` — One-line explanation (defaults to "")
+- **Required field for LLM dispatcher:** `target_contract_id` (schema rejects empty)
+- **Routes to:** `HarnessManager` mode=`refine` → `roles/refiner.md` (cheaper-tier)
+
+**Variant: `RefactorIntoExisting`** *(new in Phase 8.5.7)*
+- `prompt: str` — Verbatim user prompt (defaults to "")
+- `target_modules: tuple[str, ...]` — File paths or contract ids being refactored; MUST be non-empty when constructed by the dispatcher (defaults to `()`)
+- `rationale: str` — One-line explanation (defaults to "")
+- **Required field for LLM dispatcher:** non-empty `target_modules` (schema rejects empty list)
+- **Routes to:** `HarnessManager` mode=`refactor` → `roles/refactorer.md` (mixed-tier)
+
+**Functional Design Note:** All five variants are `@dataclass(frozen=True, slots=True)`. Defaults eliminate Optional. Consumers MUST dispatch via `match/case` and MUST cover all five variants — `case _:` fallthrough that does not raise is forbidden, mirroring `[Constraint: Coproducts Only] <adc-harness-core-constraint-03>`. The `MatchExhaustivenessChecker`'s default registry tracks all five canonical names; old code using `case NovelCommand():` continues to satisfy exhaustiveness because the runtime type IS `NewContract`.
 
 **Parity:**
-- **Implementation Scope:** `src/adc_harness/dispatcher/intents.py::RoutedIntent`, `src/adc_harness/dispatcher/intents.py::Query`, `src/adc_harness/dispatcher/intents.py::RoutineCommand`, `src/adc_harness/dispatcher/intents.py::NovelCommand`
+- **Implementation Scope:** `src/adc_harness/dispatcher/intents.py::RoutedIntent`, `src/adc_harness/dispatcher/intents.py::Query`, `src/adc_harness/dispatcher/intents.py::RoutineCommand`, `src/adc_harness/dispatcher/intents.py::NewContract`, `src/adc_harness/dispatcher/intents.py::RefineContract`, `src/adc_harness/dispatcher/intents.py::RefactorIntoExisting`
 - **Tests:**
   - `tests/test_dispatcher_intents.py::test_all_variants_are_frozen_dataclasses`
   - `tests/test_dispatcher_intents.py::test_match_exhaustiveness`
+  - `tests/test_dispatcher_intents.py::test_novel_command_is_alias_of_new_contract`
+  - `tests/test_dispatcher_intents.py::test_routed_intent_variants_tuple_listed`
 
 ---
 
@@ -110,7 +135,9 @@ The triage gateway. Stateless, single-tool, lowest-tier model. Every user prompt
 
 **Persona:** Stateless intent classifier. Reads the prompt; classifies into `RoutedIntent`; calls `handoff_to_agent`. Has no memory across invocations. Has no opinions. Has no role in implementation.
 
-**Model Tier:** `routine_coding` — routed through `[Tool: DynamicModelRouter] <adc-harness-core-tool-01>`. Cheap tier (Haiku/Flash/local model) is sufficient because the classification surface is small and well-defined.
+**Model Tier:** `routine_coding` — routed through `[Tool: DynamicModelRouter] <adc-harness-core-tool-01>`. Cheap tier (Haiku 4.5 in production per Phase 8.5.7; Flash/local model elsewhere) is sufficient because the classification surface is small and well-defined.
+
+**Phase 8.5.7 — LLM-first with rule-based fallback.** The dispatcher's primary classification path is `[Algorithm: LLMBased Classification] <adc-harness-dispatcher-algo-03>` (one Haiku 4.5 call through `[Tool: route_to_agent] <adc-harness-dispatcher-tool-04>`). The rule-based classifier (`[Algorithm: IntentClassification] <adc-harness-dispatcher-algo-01>`) survives as the fail-closed fallback for offline / CI / schema-violation paths. Both produce the same `RoutedIntent` Coproduct so callers cannot crash on the variant. The dispatcher's `handoff_to_agent` call shape is unchanged.
 
 **Tool Whitelist:** Exactly one tool — `[Tool: handoff_to_agent] <adc-harness-dispatcher-tool-01>`. The dispatcher CANNOT call `read_file`, `run_bash`, `invoke_adc_compiler`, `list_adc_contracts`, or any other tool. This is enforced by the runtime adapter's tool registration: only `handoff_to_agent` is exposed to the dispatcher's session.
 
@@ -118,7 +145,9 @@ The triage gateway. Stateless, single-tool, lowest-tier model. Every user prompt
 
 ```
 def dispatch(user_prompt: str, context: DispatcherContext) -> None:
-  intent = classify_intent(user_prompt)  # see IntentClassification algorithm
+  # Phase 8.5.7: LLM-first; rule-based fallback. Both produce RoutedIntent.
+  intent = LLMDispatcher(client).classify(user_prompt)
+  # ^ See [Algorithm: LLMBased Classification] <adc-harness-dispatcher-algo-03>
 
   match intent:
     case Query(prompt=p, read_paths=paths, rationale=r):
@@ -131,10 +160,20 @@ def dispatch(user_prompt: str, context: DispatcherContext) -> None:
         target="harness_manager",
         instructions={"mode": "routine", "prompt": p, "target_contract_id": cid, "rationale": r},
       )
-    case NovelCommand(prompt=p, working_directory=wd, rationale=r):
+    case NewContract(prompt=p, working_directory=wd, rationale=r):
       handoff_to_agent(
         target="harness_manager",
         instructions={"mode": "novel", "prompt": p, "working_directory": wd, "rationale": r},
+      )
+    case RefineContract(prompt=p, target_contract_id=cid, rationale=r):
+      handoff_to_agent(
+        target="harness_manager",
+        instructions={"mode": "refine", "prompt": p, "target_contract_id": cid, "rationale": r},
+      )
+    case RefactorIntoExisting(prompt=p, target_modules=mods, rationale=r):
+      handoff_to_agent(
+        target="harness_manager",
+        instructions={"mode": "refactor", "prompt": p, "target_modules": list(mods), "rationale": r},
       )
   # Dispatcher's session ends. Control transferred. No follow-up turn.
 ```
@@ -209,7 +248,11 @@ Returns `None` because control is transferred, not borrowed. The caller's sessio
 2. **Validated target.** The runtime adapter MUST reject `target` strings outside `{"analyst", "harness_manager"}`. An unknown target is a hard failure surfaced to the user.
 3. **Structured instructions only.** The `instructions` payload MUST be JSON-serializable. Free-text instructions are forbidden; the dispatcher's classifier already structured them.
 4. **No mid-flight mutation.** Once `handoff_to_agent` is invoked, the calling dispatcher's process state is immutable. There is no "interrupt the handoff."
-5. **Mode-flag semantics for HarnessManager.** When `target == "harness_manager"`, `instructions["mode"]` MUST be one of `"routine"` or `"novel"`. Routine mode triggers the routine-mode branch of `[Agent: HarnessManager] <adc-harness-manager-agent-01>`; novel mode triggers the novel-mode branch.
+5. **Mode-flag semantics for HarnessManager (Phase 8.5.7: 4 modes).** When `target == "harness_manager"`, `instructions["mode"]` MUST be one of `"routine" | "novel" | "refine" | "refactor"`. Each mode triggers a distinct branch of `[Agent: HarnessManager] <adc-harness-manager-agent-01>` — see that contract for the per-mode active-phase matrix and model-tier requirements. Required instruction fields by mode:
+   - `"routine"`: `target_contract_id` (existing contract to execute verbatim)
+   - `"novel"`: `working_directory` (where to draft the new contract)
+   - `"refine"`: `target_contract_id` (existing contract to modify)
+   - `"refactor"`: `target_modules` (list of file paths or contract ids being refactored)
 
 **Behavior Constraints:**
 - BLOCKING from the dispatcher's perspective: the dispatcher's session ends; it is not resumed. From the runtime's perspective, the target agent runs until its own session terminates (which may itself involve `invoke_adc_compiler` and the full Compiler loop).
@@ -337,9 +380,14 @@ class RuntimeAdapter(Protocol):
 ---
 
 ### [Algorithm: IntentClassification] <adc-harness-dispatcher-algo-01>
-Deterministic-ish triage rules the Dispatcher applies to a user prompt. Resolves to a `RoutedIntent` Coproduct variant. The classifier is intentionally pattern-based first and LLM-augmented second: pattern matches are confident, LLM hints are tie-breakers, and ambiguity defaults to `Query`.
+The dispatcher resolves a user prompt to a `RoutedIntent` Coproduct variant via TWO complementary algorithms (Phase 8.5.7 split):
 
-**Inputs:**
+- **`[Algorithm: RuleBased Classification]`** — Pure deterministic regex-based decision tree. Used as a fast-path AND as the fail-closed fallback when the LLM dispatcher is unavailable (offline, missing API key, schema violations). Only emits the three pre-Phase-8.5.7 variants (`Query`, `RoutineCommand`, `NewContract`); structurally cannot distinguish refine-vs-refactor without model judgment.
+- **`[Algorithm: LLMBased Classification]`** — Single Haiku 4.5 turn through one tool (`route_to_agent`). Emits the full 5-way Coproduct. Falls back to rule-based on any LLM failure or schema violation. Production primary path.
+
+**Why split.** Hardcoded keyword regexes freeze the system designer's biases (e.g., "refactor X" was unparseable in the original 3-variant rule set — could mean any of three things) and rot as the contract corpus grows. A model picks the right slot from prompt context. The rule-based classifier survives as the deterministic safety net: zero LLM cost in CI, deterministic behavior on the same prompt across machines, no API key required.
+
+**Inputs (both algorithms):**
 - `prompt: str` — The verbatim user prompt
 - `available_contracts: tuple[ContractListing, ...]` — Result of `list_adc_contracts()` for the active project
 
@@ -366,9 +414,14 @@ classify_intent(prompt, available_contracts) -> RoutedIntent:
       rationale="matched routine keyword without explicit contract id",
     )
 
-  # --- 3. Novel command class — explicit architectural / new-feature language ---
+  # --- 3. New-contract class — explicit architectural / new-feature language ---
+  # Phase 8.5.7: emits NewContract (NovelCommand is a deprecated alias).
+  # Rule-based classifier intentionally does NOT distinguish RefineContract
+  # or RefactorIntoExisting — those require model judgment; the LLMDispatcher
+  # handles the full 5-way classification. Rule-based stays the deterministic
+  # fail-closed fallback.
   if matches_novel_keywords(prompt):
-    return NovelCommand(
+    return NewContract(
       prompt=prompt, working_directory=os.getcwd(),
       rationale="matched novel keyword",
     )
@@ -391,7 +444,7 @@ classify_intent(prompt, available_contracts) -> RoutedIntent:
 - A prompt that matches BOTH routine AND novel keywords — Novel wins, because routine without an explicit contract reference is ambiguous and novel is the safer assumption (drafting a fresh contract is reversible; running the wrong existing contract may not be).
 - Empty prompt — Returns `Query(prompt="", rationale="empty prompt; analyst will request clarification")`.
 
-**Why pattern-first, LLM-second:** A keyword regex is deterministic, debuggable, and free. The dispatcher's role-prompt instructs the cheap LLM to *confirm* the pattern result and override only on clear mismatch (e.g., "execute the new payment processor I just thought up" — the keywords say routine, but "I just thought up" is novel). Overrides MUST be logged to the rationale string for trace audits.
+**Why pattern-first as fallback, LLM-first as primary:** A keyword regex is deterministic, debuggable, and free — but cannot distinguish refine-from-refactor-from-new without contextual judgment. The LLM dispatcher (`[Algorithm: LLMBased Classification] <adc-harness-dispatcher-algo-03>`) is primary in production; the rule-based classifier is the fail-closed fallback (network outage, schema violation, missing API key). Both produce the same `RoutedIntent` Coproduct so callers cannot crash on the variant.
 
 **Parity:**
 - **Implementation Scope:** `src/adc_harness/dispatcher/classify.py::classify_intent`
@@ -402,6 +455,117 @@ classify_intent(prompt, available_contracts) -> RoutedIntent:
   - `tests/test_intent_classification.py::test_ambiguous_prompt_defaults_to_query`
   - `tests/test_intent_classification.py::test_query_priority_over_novel_on_overlap`
   - `tests/test_intent_classification.py::test_novel_priority_over_routine_on_overlap`
+
+### [Algorithm: LLMBased Classification] <adc-harness-dispatcher-algo-03>
+Single-turn Haiku 4.5 LLM call through one tool (`route_to_agent`). Production primary path for the Dispatcher (Phase 8.5.7). Falls back to `[Algorithm: IntentClassification] <adc-harness-dispatcher-algo-01>` (the rule-based classifier) on any failure mode.
+
+**Inputs:**
+- `prompt: str` — The verbatim user prompt
+- `available_contracts: tuple[ContractListing, ...]` — Optional discovery context (passed through to the fallback if used)
+- `working_directory: str` — Optional default for `NewContract`'s `working_directory` field
+
+**Algorithm (one LLM call per `classify`):**
+```
+def classify_via_llm(prompt, available_contracts, working_directory) -> RoutedIntent:
+  if not prompt:
+    return rule_based_fallback(prompt, available_contracts)  # short-circuit empty
+
+  try:
+    response = client.generate(
+      context=[Message(role="user", content=prompt)],
+      tools=[ROUTE_TO_AGENT_SCHEMA],   # see [Tool: route_to_agent]
+      system=DISPATCHER_SYSTEM_PROMPT, # cache_control: ephemeral
+    )
+  except Exception as exc:
+    return fallback_with_log(prompt, available_contracts, f"llm error: {exc!r}")
+
+  if not response.tool_calls:
+    return fallback_with_log(prompt, available_contracts, "no tool calls")
+
+  call = response.tool_calls[0]
+  if call.name != "route_to_agent":
+    return fallback_with_log(prompt, available_contracts, f"wrong tool: {call.name}")
+
+  try:
+    return parse_route_to_agent_call(call.arguments, working_directory)
+  except SchemaViolation as exc:
+    return fallback_with_log(prompt, available_contracts, f"schema violation: {exc}")
+```
+
+**Per-variant schema enforcement (parser):**
+- `target == "analyst"` → emit `Query(prompt, read_paths, rationale)`
+- `target == "harness_manager"` requires `mode in {routine, novel, refine, refactor}`
+  - `mode == "routine"` → REQUIRES non-empty `target_contract_id` → `RoutineCommand`
+  - `mode == "novel"` → emit `NewContract(prompt, working_directory, rationale)`
+  - `mode == "refine"` → REQUIRES non-empty `target_contract_id` → `RefineContract`
+  - `mode == "refactor"` → REQUIRES non-empty `target_modules` (list of strings) → `RefactorIntoExisting`
+
+Any required-field violation triggers the fallback (NOT a raise across the boundary).
+
+**Fallback events trace:** The `LLMDispatcher` instance maintains a bounded ring buffer (max 100 entries) of fallback reasons. Tests assert on this; production observability surfaces it as a counter.
+
+**System prompt caching:** The dispatcher system prompt + `route_to_agent` tool schema render into the cacheable prefix. Haiku 4.5 minimum cacheable prefix is 4096 tokens; the dispatcher prefix is roughly 800 tokens (system) + 600 tokens (tool schema) ≈ 1.4K, opportunistically cached. Hot dispatchers serving many classifications can pad with `available_contracts` listings to push the prefix above the 4K threshold.
+
+**Parity:**
+- **Implementation Scope:** `src/adc_harness/dispatcher/llm_classifier.py::LLMDispatcher`, `src/adc_harness/dispatcher/llm_classifier.py::DISPATCHER_SYSTEM_PROMPT`, `src/adc_harness/dispatcher/llm_classifier.py::build_haiku_dispatcher_system_block`
+- **Tests:**
+  - `tests/dispatcher/test_llm_classifier.py::test_routes_query_when_target_is_analyst`
+  - `tests/dispatcher/test_llm_classifier.py::test_routes_routine_command_when_mode_routine`
+  - `tests/dispatcher/test_llm_classifier.py::test_routes_new_contract_when_mode_novel`
+  - `tests/dispatcher/test_llm_classifier.py::test_routes_refine_contract_when_mode_refine`
+  - `tests/dispatcher/test_llm_classifier.py::test_routes_refactor_into_existing_when_mode_refactor`
+  - `tests/dispatcher/test_llm_classifier.py::test_refine_without_target_contract_id_falls_back`
+  - `tests/dispatcher/test_llm_classifier.py::test_refactor_without_target_modules_falls_back`
+  - `tests/dispatcher/test_llm_classifier.py::test_network_exception_triggers_fallback`
+  - `tests/dispatcher/test_llm_classifier.py::test_no_tool_calls_triggers_fallback`
+  - `tests/dispatcher/test_llm_classifier.py::test_empty_prompt_uses_fallback_directly`
+  - `tests/dispatcher/test_llm_classifier.py::test_haiku_dispatcher_system_block_attaches_cache_control`
+
+### [Tool: route_to_agent] <adc-harness-dispatcher-tool-04>
+The single tool exposed to the Haiku 4.5 dispatcher session. JSON-Schema-typed; covers all five `RoutedIntent` variants via a discriminated union on `target` + `mode`.
+
+**Schema (Anthropic tool-use format):**
+```json
+{
+  "name": "route_to_agent",
+  "description": "Classify the user's prompt and route it to the correct agent. Pick exactly ONE target+mode combination from these five [...].",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "target":              {"type": "string", "enum": ["analyst", "harness_manager"]},
+      "mode":                {"type": "string", "enum": ["routine", "novel", "refine", "refactor"]},
+      "prompt":              {"type": "string"},
+      "target_contract_id":  {"type": "string"},
+      "working_directory":   {"type": "string"},
+      "target_modules":      {"type": "array", "items": {"type": "string"}},
+      "read_paths":          {"type": "array", "items": {"type": "string"}},
+      "rationale":           {"type": "string"}
+    },
+    "required": ["target", "prompt", "rationale"],
+    "additionalProperties": false
+  }
+}
+```
+
+**Per-variant required fields (validator-enforced, NOT schema-enforced — JSON Schema lacks discriminated-union required-field enforcement):**
+
+| Variant | Additional required field |
+|---|---|
+| `Query` (target=analyst) | none beyond top-level required |
+| `RoutineCommand` (target=harness_manager, mode=routine) | `target_contract_id` (non-empty) |
+| `NewContract` (target=harness_manager, mode=novel) | `working_directory` (defaults to `os.getcwd()` if omitted) |
+| `RefineContract` (target=harness_manager, mode=refine) | `target_contract_id` (non-empty) |
+| `RefactorIntoExisting` (target=harness_manager, mode=refactor) | `target_modules` (non-empty list) |
+
+The validator (`_parse_route_to_agent_call` in `llm_classifier.py`) enforces these. Schema violations raise `_SchemaViolation` internally; the `LLMDispatcher` catches and falls back to the rule-based classifier.
+
+**Parity:**
+- **Implementation Scope:** `src/adc_harness/dispatcher/llm_classifier.py::ROUTE_TO_AGENT_SCHEMA`, `src/adc_harness/dispatcher/llm_classifier.py::_parse_route_to_agent_call`
+- **Tests:**
+  - `tests/dispatcher/test_llm_classifier.py::test_route_to_agent_schema_has_required_shape`
+  - `tests/dispatcher/test_llm_classifier.py::test_routine_without_target_contract_id_falls_back`
+  - `tests/dispatcher/test_llm_classifier.py::test_unknown_target_falls_back`
+  - `tests/dispatcher/test_llm_classifier.py::test_unknown_mode_falls_back`
 
 ### [Algorithm: ReadOnlyBashSemantics] <adc-harness-dispatcher-algo-02>
 Defines the deterministic shell-composition rules `run_bash_readonly` (`[Agent: Analyst] <adc-harness-dispatcher-agent-02>`) MUST enforce before invoking a child process. The Analyst's allowlist names individual commands (`git log`, `cat`, `rg`, etc.); this algorithm names which composition primitives are legal between them. Together they enforce `[Constraint: Read-Only Analyst] <adc-harness-dispatcher-cons-03>` and `[Constraint: Paranoid I/O] <adc-harness-core-constraint-05>`.
@@ -572,7 +736,7 @@ pytest tests/test_dispatcher.py::test_existing_contract_routes_to_routine_mode
 - **Tests:** `tests/test_dispatcher.py::test_existing_contract_routes_to_routine_mode`
 
 ### [TestScenario: New-Feature Prompt Routes to HarnessManager Novel Mode] <adc-harness-dispatcher-test-03>
-A prompt that asks for new functionality produces a `NovelCommand` intent.
+A prompt that asks for new functionality produces a `NewContract` intent (Phase 8.5.7: was `NovelCommand`; alias preserved).
 
 **Acceptance Command:**
 ```
@@ -644,6 +808,69 @@ pytest tests/test_dispatcher.py::test_dispatcher_session_exposes_only_handoff_to
 - **Implementation Scope:** `src/adc_harness/dispatcher/__init__.py`, `src/adc_harness/adapters/`
 - **Tests:** `tests/test_dispatcher.py::test_dispatcher_session_exposes_only_handoff_tool`
 
+### [TestScenario: Iterative Refinement Routes to RefineContract via parent_task_id] <adc-harness-dispatcher-test-08>
+A task carrying `parent_task_id` metadata routes to `RefineContract` (mode=`refine`) WITHOUT invoking the LLM dispatcher. The bench adapter detects parent_task_id deterministically and calls HarnessManager directly.
+
+**Acceptance Command:**
+```
+pytest swe_bench_adc/tests/test_adc_harness_adapter_iterative.py::test_run_routes_iterative_task_through_refinement_contract
+```
+
+**Pass Criteria:**
+- Input task: `{"instance_id": "adc-task-001-1-add-pagination", "parent_task_id": "adc-task-001-rest-api", "problem_statement": "..."}`
+- Adapter detects `parent_task_id` (top-level OR `adc_metadata.parent_task_id`).
+- Parent workspace is copied to the iteration workspace; `__pycache__`, `.git` are excluded; `.venv` IS preserved.
+- Dispatcher is SKIPPED (zero LLM calls for routing).
+- Refinement contract has step 0 = `00_baseline_preservation_gate` (re-runs all preexisting tests).
+- Result metadata includes `parent_task_id`, `dispatcher_skipped=True`, `mode="refine"`.
+
+**Parity:**
+- **Implementation Scope:** `swe_bench_adc/adapters/adc_harness_adapter.py::AdcHarnessAdapter.run` (parent_task_id branch), `swe_bench_adc/adapters/adc_harness_adapter.py::_build_refinement_contract`
+- **Tests:**
+  - `swe_bench_adc/tests/test_adc_harness_adapter_iterative.py::test_run_routes_iterative_task_through_refinement_contract`
+  - `swe_bench_adc/tests/test_adc_harness_adapter_iterative.py::test_run_iterative_path_copies_parent_workspace`
+  - `swe_bench_adc/tests/test_adc_harness_adapter_iterative.py::test_refinement_contract_has_baseline_gate_as_step_zero`
+
+### [TestScenario: Refactor Prompt Routes to RefactorIntoExisting] <adc-harness-dispatcher-test-09>
+A prompt with refactor intent + identifiable target modules routes to `RefactorIntoExisting` via the LLM dispatcher (Phase 8.5.7).
+
+**Acceptance Command:**
+```
+pytest tests/dispatcher/test_llm_classifier.py::test_routes_refactor_into_existing_when_mode_refactor
+```
+
+**Pass Criteria:**
+- Fake LLM client returns `route_to_agent(target="harness_manager", mode="refactor", target_modules=[...])`.
+- Dispatcher emits a `RefactorIntoExisting` Coproduct variant.
+- `target_modules` tuple is non-empty.
+- Schema rejects `target_modules=[]` and triggers fallback to rule-based classifier.
+
+**Parity:**
+- **Implementation Scope:** `src/adc_harness/dispatcher/llm_classifier.py::LLMDispatcher`, `src/adc_harness/dispatcher/llm_classifier.py::_parse_route_to_agent_call`
+- **Tests:**
+  - `tests/dispatcher/test_llm_classifier.py::test_routes_refactor_into_existing_when_mode_refactor`
+  - `tests/dispatcher/test_llm_classifier.py::test_refactor_without_target_modules_falls_back`
+
+### [TestScenario: New-Architecture Prompt Routes to NewContract via Greenfield Path] <adc-harness-dispatcher-test-10>
+A greenfield prompt (no parent_task_id, novel keywords matched) routes to `NewContract` (mode=`novel`) via the LLM dispatcher OR the rule-based fallback. Both paths produce the same variant; the test exercises the LLM-routed path.
+
+**Acceptance Command:**
+```
+pytest tests/dispatcher/test_llm_classifier.py::test_routes_new_contract_when_mode_novel
+```
+
+**Pass Criteria:**
+- Fake LLM client returns `route_to_agent(target="harness_manager", mode="novel", working_directory="/proj")`.
+- Dispatcher emits a `NewContract` Coproduct variant.
+- `working_directory` is propagated.
+- Rule-based fallback (when LLM unavailable) also produces `NewContract` for novel-keyword prompts (the back-compat alias `NovelCommand` remains a re-export of `NewContract`).
+
+**Parity:**
+- **Implementation Scope:** `src/adc_harness/dispatcher/llm_classifier.py::LLMDispatcher`, `src/adc_harness/dispatcher/classify.py::classify_intent` (fallback path)
+- **Tests:**
+  - `tests/dispatcher/test_llm_classifier.py::test_routes_new_contract_when_mode_novel`
+  - `tests/test_dispatcher_intents.py::test_novel_command_is_alias_of_new_contract`
+
 ---
 
 ### [Reference: Cross-Contract Anchors] <adc-harness-dispatcher-ref-01>
@@ -657,4 +884,4 @@ This contract depends on the following blocks defined in sibling contracts. Impl
 - `[Tool: SandboxedEnvironment] <adc-harness-core-tool-02>` — the I/O envelope `list_adc_contracts` and `run_bash_readonly` route through
 - `[Tool: Runtime CLI Entry] <adc-harness-runtime-tool-02>` — the subprocess the dispatcher's downstream Manager ultimately invokes
 - `[Tool: invoke_adc_compiler] <adc-harness-manager-tool-01>` — the bridge tool whose synchronous span defines the hook-subversion window
-- `[Agent: HarnessManager] <adc-harness-manager-agent-01>` — the dual-mode handler that receives both `RoutineCommand` and `NovelCommand` handoffs
+- `[Agent: HarnessManager] <adc-harness-manager-agent-01>` — the four-mode handler (Phase 8.5.7: routine | novel | refine | refactor) that receives `RoutineCommand`, `NewContract`, `RefineContract`, and `RefactorIntoExisting` handoffs
