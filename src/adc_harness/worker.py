@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import datetime
 import json
-import shlex
 import time
 import traceback
 from dataclasses import dataclass, field
@@ -69,31 +68,67 @@ class Message:
     Frozen so the worker does not accidentally mutate prior messages mid-loop.
     The ``tag`` field is harness-internal — used for re-anchoring and is never
     sent to the LLM.
+
+    ``content_blocks`` is the structured-content escape hatch added in Phase
+    8.2.2 so we can persist Anthropic ``tool_use`` and ``tool_result`` blocks
+    verbatim across turns. When empty (the default, and the only shape used
+    by every pre-8.2.2 caller and test), the legacy string ``content`` is the
+    payload. When populated, the AnthropicClient emits the blocks verbatim
+    instead of falling back to ``content`` — that's how we preserve the
+    assistant turn (with its `tool_use_id`s) and the matching ``user``
+    message carrying ``tool_result`` blocks. The pairing is what fixes the
+    Phase 8.2.1 amnesia: Claude sees "I called run_bash with id X, then user
+    returned tool_result for X" — a coherent prior turn it can build on.
     """
 
     role: str = ""
     content: str = ""
     tag: str = ""
+    content_blocks: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class ToolCall:
-    """A single tool invocation requested by the model."""
+    """A single tool invocation requested by the model.
+
+    ``tool_use_id`` carries the Anthropic-assigned ``toolu_…`` correlation
+    handle so the worker can build a matching ``tool_result`` block for the
+    next user turn. Defaults to empty for backward compatibility with test
+    fakes and pre-8.2.2 callers that constructed ``ToolCall`` by hand; the
+    AnthropicClient always populates it from the SDK response.
+    """
 
     name: str = ""
     arguments: dict[str, Any] = field(default_factory=dict)
+    tool_use_id: str = ""
 
     def to_command(self) -> list[str]:
         """Produce a shell argv for ``run_bash``-style tools.
 
         For the worker's purposes, ``run_bash`` carries a ``command`` argument
-        which is split via ``shlex``. Other tools (read_file, etc.) are not
-        run as subprocesses — they're handled by tool-specific dispatch in
-        the worker; this method services the bash case.
+        that the model expects to run *through* a shell — heredocs, redirects
+        (``>``, ``>>``), pipes (``|``), boolean chains (``&&``, ``||``),
+        command substitution (``$(...)``), and env-var expansion all have to
+        work because Claude relies on them to write files and inspect the
+        workspace. The earlier ``shlex.split`` path turned every such command
+        into a misparsed argv (e.g. ``cat: >: No such file or directory``)
+        and broke Phase 8.2 task-001 on step 1.
+
+        Wrapping as ``["bash", "-c", command]`` defers parsing to the shell,
+        which is the only POSIX-correct way to dispatch these constructs.
+        ``SandboxedEnvironment.run`` then ``execvp``'s ``bash`` directly under
+        the existing PTY discipline, so the timeout, truncation, and
+        stdin-interception invariants are preserved unchanged.
+
+        Other tools (read_file, etc.) are not run as subprocesses — they're
+        handled by tool-specific dispatch in the worker; this method services
+        the bash case only.
         """
         if self.name in {"run_bash", "bash", "shell"}:
             command = self.arguments.get("command", "")
-            return shlex.split(command) if command else []
+            if not command:
+                return []
+            return ["bash", "-c", command]
         # Default: pass arguments verbatim as argv.
         argv = self.arguments.get("argv")
         if isinstance(argv, list):
@@ -109,11 +144,21 @@ class LLMResponse:
     optional (defaults to ``None``) so legacy clients and test fakes that do
     not populate it remain valid. The worker emits an ``LLMUsage`` trace event
     on each successful generate that has a non-None usage.
+
+    ``assistant_blocks`` is the verbatim Anthropic content-block list from
+    the SDK response (text blocks + tool_use blocks, normalized to plain
+    dicts). Added in Phase 8.2.2 so the worker can re-emit the assistant
+    turn into the next call's context — without it, Claude has no memory of
+    the tool_use it just issued and the API receives orphaned tool_result
+    blocks that lose their meaning. Test fakes may leave this empty and the
+    worker degrades gracefully (no assistant turn appended), preserving
+    backward-compat with every pre-8.2.2 ScriptedClient.
     """
 
     tool_calls: tuple[ToolCall, ...] = ()
     summary: str = ""
     usage: LLMUsage | None = None
+    assistant_blocks: tuple[dict[str, Any], ...] = ()
 
 
 class LLMClient(Protocol):
@@ -169,10 +214,66 @@ def _build_initial_context(block: SequenceStep, contract: ADCContract) -> list[M
 
 
 def _format_tool_result(call: ToolCall, sandbox_output: str, exit_code: int) -> Message:
+    """Build a legacy single-tool-result Message (string-content variant).
+
+    Retained for backward compatibility with callers / tests that don't
+    care about Anthropic's tool_use_id correlation. The Phase 8.2.2 worker
+    no longer uses this — see ``_build_tool_result_block`` for the
+    structured-block variant the worker now appends as a single user turn
+    after each batch of tool dispatches.
+    """
     body = (
         f"tool={call.name}\nexit_code={exit_code}\noutput:\n{sandbox_output}"
     )
     return Message(role="tool", content=body, tag=f"tool:{call.name}")
+
+
+def _build_tool_result_block(
+    call: ToolCall, sandbox_output: str, exit_code: int
+) -> dict[str, Any]:
+    """Build one Anthropic ``tool_result`` content block for a tool dispatch.
+
+    Each block carries the originating ``tool_use_id`` so the API can
+    correlate it with the prior assistant turn's ``tool_use`` of the same
+    id. ``is_error`` is set when the sandbox returned a non-zero exit so
+    Claude sees the result framed as a tool failure (per the Anthropic
+    SDK convention) without us having to munge the body text.
+
+    The body itself is the raw sandbox output — Claude's prompt-caching
+    behavior tolerates this fine since the prefix invariants are about the
+    system + tool-schema prefix, not the per-turn user content.
+    """
+    block: dict[str, Any] = {
+        "type": "tool_result",
+        "tool_use_id": call.tool_use_id,
+        "content": sandbox_output,
+    }
+    if exit_code != 0:
+        block["is_error"] = True
+    return block
+
+
+def _build_assistant_message(response: LLMResponse) -> Message | None:
+    """Construct an ``assistant`` Message from the LLM's response blocks.
+
+    Returns ``None`` when the response carries no structured blocks — that's
+    the test-fake / pre-8.2.2 path where ``ScriptedClient`` returns
+    ``LLMResponse(tool_calls=...)`` without ``assistant_blocks``. Returning
+    None tells the worker to skip the append; the test's existing
+    expectations about context shape stay intact.
+
+    When blocks ARE present, we wrap them in a Message with
+    ``content_blocks`` set so the AnthropicClient's ``_format_messages``
+    emits them verbatim (preserving each ``tool_use`` block's id, which is
+    what fixes the amnesia).
+    """
+    if not response.assistant_blocks:
+        return None
+    return Message(
+        role="assistant",
+        content_blocks=response.assistant_blocks,
+        tag="assistant_turn",
+    )
 
 
 def _format_failure_for_next_turn(outcome: VerifierOutcome) -> Message:
@@ -290,7 +391,20 @@ class MorphismEvaluator:
                 self._emit_turn_ended(block.step_id, turn, turn_started_at)
                 return yield_result
 
-            # Dispatch any tool calls through the sandbox.
+            # Phase 8.2.2 — persist the assistant turn so the next call sees
+            # the prior tool_use blocks. Without this Claude has amnesia and
+            # re-issues the same tool call every turn until thrashing fires.
+            assistant_msg = _build_assistant_message(response)
+            if assistant_msg is not None:
+                context.append(assistant_msg)
+
+            # Dispatch any tool calls through the sandbox. Each dispatch
+            # produces one structured tool_result block carrying the
+            # originating tool_use_id; we collect them and emit them as a
+            # single user turn so the API's invariant (each assistant
+            # tool_use is followed by a user tool_result for the same id) is
+            # preserved.
+            tool_result_blocks: list[dict[str, Any]] = []
             for call in response.tool_calls:
                 if call.name == "yield_to_architect":
                     # Already handled above; defensive guard.
@@ -321,11 +435,40 @@ class MorphismEvaluator:
                         wallclock_iso=_iso_now(),
                     )
                 )
-                context.append(
-                    _format_tool_result(call, tool_result.output, tool_result.exit_code)
-                )
+                # Structured-block path (used in production with the real
+                # AnthropicClient): collect tool_result blocks for one
+                # combined user turn.
+                if call.tool_use_id:
+                    tool_result_blocks.append(
+                        _build_tool_result_block(
+                            call, tool_result.output, tool_result.exit_code
+                        )
+                    )
+                else:
+                    # Legacy / test-fake path: ToolCall has no tool_use_id
+                    # because the test didn't populate one. Fall back to the
+                    # pre-8.2.2 single-message format so existing tests
+                    # (test_worker.py uses ScriptedClient with bare ToolCall)
+                    # keep passing without modification.
+                    context.append(
+                        _format_tool_result(
+                            call, tool_result.output, tool_result.exit_code
+                        )
+                    )
                 if tool_result.exit_code != 0:
                     recent_errors.append(tool_result.output)
+
+            # Emit the combined user turn with tool_result blocks (production
+            # path). For test fakes that left tool_use_id empty above this
+            # list will be empty and we skip the append entirely.
+            if tool_result_blocks:
+                context.append(
+                    Message(
+                        role="user",
+                        content_blocks=tuple(tool_result_blocks),
+                        tag="tool_results_turn",
+                    )
+                )
 
             outcome = self.verifier.verify(block)
             if outcome.passed:
@@ -469,4 +612,7 @@ __all__ = [
     "bottom_anchor_global_rules",
     "format_global_rules_block",
     "is_global_rules_message",
+    # Phase 8.2.2 helpers exported for test introspection.
+    "_build_assistant_message",
+    "_build_tool_result_block",
 ]

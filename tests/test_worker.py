@@ -248,6 +248,133 @@ def test_global_rules_re_anchored_each_turn(tmp_path) -> None:
 # -----------------------------------------------------------------------------
 
 
+# -----------------------------------------------------------------------------
+# Phase 8.2.2 — assistant-turn persistence (amnesia fix)
+# -----------------------------------------------------------------------------
+
+
+def test_assistant_turn_persisted_in_context(tmp_path) -> None:
+    """After turn 1, the next call's context must contain an assistant Message.
+
+    The Phase 8.2.1 amnesia bug was: the worker dispatched a tool, dropped
+    the assistant turn, and the next generate() saw no record of what
+    Claude had just done — Claude reissued the same tool_use forever.
+    With the fix, every generate() after turn 0 must observe the prior
+    assistant turn (with its tool_use blocks) in its context.
+    """
+    # Turn 0 returns a run_bash tool call carrying assistant_blocks (mimics
+    # what the real AnthropicClient now returns after Phase 8.2.2). Turn 1
+    # returns no tool calls so the loop hits MAX_TURNS quickly.
+    bash_call = ToolCall(
+        name="run_bash",
+        arguments={"command": "echo hi"},
+        tool_use_id="toolu_test_001",
+    )
+    assistant_blocks_turn0 = (
+        {"type": "text", "text": "I will run echo."},
+        {
+            "type": "tool_use",
+            "id": "toolu_test_001",
+            "name": "run_bash",
+            "input": {"command": "echo hi"},
+        },
+    )
+    responses = [
+        LLMResponse(
+            tool_calls=(bash_call,),
+            summary="ran",
+            assistant_blocks=assistant_blocks_turn0,
+        ),
+        # Turn 1 — should see the assistant turn from turn 0 in its context.
+        LLMResponse(summary="done", assistant_blocks=()),
+    ]
+    client = _ScriptedClient(responses)
+    evaluator = _make_evaluator(tmp_path, client, max_turns=2)
+    # Use a success_command that always fails to force a second turn.
+    evaluator.evaluate_morphism(
+        _step("amnesia_fix", "false"),
+        _contract(),
+    )
+    assert len(client.calls) >= 2
+    # Turn 1's context (the second generate's first arg) must include an
+    # assistant message carrying the tool_use block from turn 0.
+    turn1_ctx = client.calls[1][0]
+    assistant_msgs = [m for m in turn1_ctx if m.role == "assistant"]
+    assert len(assistant_msgs) >= 1, (
+        f"expected assistant turn persisted; got roles={[m.role for m in turn1_ctx]}"
+    )
+    # The assistant message must carry the original tool_use block intact.
+    last_assistant = assistant_msgs[-1]
+    assert last_assistant.content_blocks, "assistant turn missing content_blocks"
+    tool_use_blocks = [
+        b for b in last_assistant.content_blocks if b.get("type") == "tool_use"
+    ]
+    assert len(tool_use_blocks) == 1
+    assert tool_use_blocks[0]["id"] == "toolu_test_001"
+    assert tool_use_blocks[0]["name"] == "run_bash"
+
+
+def test_tool_use_ids_correlated_in_user_results(tmp_path) -> None:
+    """Each user(tool_result) message must reference the prior assistant's tool_use_id.
+
+    Anthropic's API rejects with a 400 when a tool_result references an id
+    not introduced by the prior assistant turn. The worker now collects
+    tool_result blocks per turn and emits them as a single user message
+    with content_blocks; each block must carry the originating
+    tool_use_id verbatim.
+    """
+    bash_call = ToolCall(
+        name="run_bash",
+        arguments={"command": "ls"},
+        tool_use_id="toolu_corr_42",
+    )
+    responses = [
+        LLMResponse(
+            tool_calls=(bash_call,),
+            summary="listing",
+            assistant_blocks=(
+                {
+                    "type": "tool_use",
+                    "id": "toolu_corr_42",
+                    "name": "run_bash",
+                    "input": {"command": "ls"},
+                },
+            ),
+        ),
+        LLMResponse(summary="done", assistant_blocks=()),
+    ]
+    client = _ScriptedClient(responses)
+    evaluator = _make_evaluator(tmp_path, client, max_turns=2)
+    evaluator.evaluate_morphism(
+        _step("corr_fix", "false"),
+        _contract(),
+    )
+    # Inspect turn 1's context for the user(tool_result) message.
+    turn1_ctx = client.calls[1][0]
+    user_result_msgs = [
+        m
+        for m in turn1_ctx
+        if m.role == "user" and m.content_blocks
+    ]
+    assert len(user_result_msgs) >= 1, (
+        f"expected user message with tool_result blocks; got "
+        f"roles={[(m.role, bool(m.content_blocks)) for m in turn1_ctx]}"
+    )
+    found_ids: set[str] = set()
+    for msg in user_result_msgs:
+        for block in msg.content_blocks:
+            if block.get("type") == "tool_result":
+                found_ids.add(block.get("tool_use_id", ""))
+    assert "toolu_corr_42" in found_ids, (
+        f"tool_use_id not propagated to tool_result; found ids={found_ids}"
+    )
+
+
+# -----------------------------------------------------------------------------
+# match-exhaustiveness static check
+# -----------------------------------------------------------------------------
+
+
 def test_match_is_exhaustive_in_worker() -> None:
     """The worker module's matches over ComputationResult are exhaustive.
 
