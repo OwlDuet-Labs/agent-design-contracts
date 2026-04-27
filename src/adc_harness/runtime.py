@@ -275,4 +275,11 @@ __all__ = [
 
 
 if __name__ == "__main__":  # pragma: no cover
-    sys.exit(cli_main())
+    # Production wiring (Phase 8.2): bind the runtime to AnthropicClient.
+    # Tests inject their own runtime_factory via cli_main(runtime_factory=...);
+    # the live CLI defaults to the Anthropic-backed factory.
+    try:
+        from .clients.runtime_wiring import build_default_runtime as _factory
+    except ImportError:
+        _factory = None
+    sys.exit(cli_main(runtime_factory=_factory))

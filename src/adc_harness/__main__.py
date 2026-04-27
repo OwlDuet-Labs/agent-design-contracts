@@ -15,4 +15,8 @@ from .runtime import cli_main
 
 
 if __name__ == "__main__":
-    sys.exit(cli_main())
+    try:
+        from .clients.runtime_wiring import build_default_runtime as _factory
+    except ImportError:
+        _factory = None
+    sys.exit(cli_main(runtime_factory=_factory))

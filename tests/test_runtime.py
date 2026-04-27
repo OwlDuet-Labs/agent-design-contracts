@@ -377,24 +377,43 @@ def test_serialize_report_round_trips() -> None:
 def test_cli_can_be_invoked_as_module_subprocess(tmp_path) -> None:
     """Smoke test for ``python -m adc_harness.runtime`` end-to-end via subprocess.
 
-    Invokes the module without a runtime_factory, expecting exit code 1
-    (CompilerPanic) — confirms the module-shim wiring is intact even though
-    the build does not bundle a default LLM-bound runtime.
+    Confirms the module-shim wiring is intact and the CLI exits with a
+    canonical code. Uses an EMPTY-sequence contract so no LLM call is
+    issued (cost discipline) and runs from ``tmp_path`` so the production
+    factory's WorkspaceManager cannot pollute the host repo (see Phase 8.2
+    finding: a prior version of this test used ``cwd=repo_root`` plus a
+    ``success_command: "true"`` step, which caused the harness to commit
+    files into the host adc-labs repo with message ``adc-harness: 01_only``
+    on the very first turn).
     """
-    contract_path = _write_minimal_yaml_contract(tmp_path)
-    # Must run from repo root so ``import src.adc_harness`` resolves.
+    # Empty contract — zero sequence steps, zero LLM calls.
+    empty_contract = tmp_path / "empty.yaml"
+    empty_contract.write_text("intent: test\nglobal_rules: []\nsequence: []\n")
     repo_root = pathlib.Path(__file__).resolve().parent.parent
+    # Initialize an isolated git repo under tmp_path; the production
+    # factory's WorkspaceManager will resolve cwd as the workspace root.
+    subprocess.run(["git", "init", "-b", "main", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "test@e.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=tmp_path, check=True)
+    (tmp_path / "seed").write_text("seed\n")
+    subprocess.run(["git", "add", "seed"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "seed", "-q"], cwd=tmp_path, check=True)
+
+    # Strip ANTHROPIC_API_KEY from the subprocess env so even if the
+    # production factory is wired in (Phase 8.2+), no live API call can
+    # happen during this test.
+    env = {k: v for k, v in __import__("os").environ.items() if k != "ANTHROPIC_API_KEY"}
+    env["PYTHONPATH"] = f"{repo_root / 'src'}"
     proc = subprocess.run(
-        [sys.executable, "-m", "adc_harness.runtime", "--contract", str(contract_path)],
-        cwd=repo_root,
+        [sys.executable, "-m", "adc_harness.runtime", "--contract", str(empty_contract)],
+        cwd=tmp_path,
         capture_output=True,
         text=True,
-        env={
-            **__import__("os").environ,
-            "PYTHONPATH": f"{repo_root / 'src'}",
-        },
+        env=env,
     )
-    # Either 0/130/140 (some downstream hook supplied a factory; unlikely in
-    # vanilla test) OR 1 (no factory bound). Both are acceptable for the smoke
-    # test; the key is the process did NOT hang or segfault.
+    # 0 (ProofSuccess on empty sequence — production factory is wired) OR
+    # 1 (CompilerPanic — no factory bound). Both confirm the shim works
+    # without segfault. 130/140 are unreachable on an empty sequence but
+    # remain accepted for forward compatibility.
     assert proc.returncode in (0, 1, 130, 140)
