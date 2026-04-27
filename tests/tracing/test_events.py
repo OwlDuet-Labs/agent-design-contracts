@@ -1,7 +1,7 @@
 """Tests for src/adc_harness/tracing/events.py — TraceEvent ADT.
 
 Validates Parity for:
-- adc-harness-tracing-dm-01    (TraceEvent Coproduct, 9 variants)
+- adc-harness-tracing-dm-01    (TraceEvent Coproduct, 10 variants as of Phase 8.5.2)
 - adc-harness-tracing-cons-04  (Bottom-Truncated Event Payloads)
 """
 from __future__ import annotations
@@ -23,6 +23,7 @@ from src.adc_harness.tracing.events import (
     TraceEvent,
     TurnEnded,
     TurnStarted,
+    WorkspaceUnchanged,
     event_from_dict,
 )
 
@@ -39,6 +40,7 @@ def test_all_variants_are_frozen_dataclasses() -> None:
         ToolReturned,
         ThrashingDetected,
         RollbackPerformed,
+        WorkspaceUnchanged,
         LLMUsage,
     ):
         assert dataclasses.is_dataclass(cls)
@@ -58,6 +60,7 @@ def test_event_type_discriminator_set() -> None:
         (ToolReturned, "tool_returned"),
         (ThrashingDetected, "thrashing_detected"),
         (RollbackPerformed, "rollback_performed"),
+        (WorkspaceUnchanged, "workspace_unchanged"),
         (LLMUsage, "llm_usage"),
     ]
     seen_types = set()
@@ -65,13 +68,14 @@ def test_event_type_discriminator_set() -> None:
         instance = cls()
         assert instance.event_type == expected_type
         seen_types.add(instance.event_type)
-    assert len(seen_types) == 9
+    assert len(seen_types) == 10
 
 
 def test_event_schema_version_default() -> None:
     """All variants default to schema version "1.0"."""
     for cls in (BlockStarted, BlockEnded, TurnStarted, TurnEnded, ToolCalled,
-                ToolReturned, ThrashingDetected, RollbackPerformed, LLMUsage):
+                ToolReturned, ThrashingDetected, RollbackPerformed,
+                WorkspaceUnchanged, LLMUsage):
         assert cls().event_schema_version == "1.0"
 
 
@@ -102,7 +106,8 @@ def test_trace_event_union_membership() -> None:
     """Every variant class is a member of the TraceEvent Union alias."""
     members = set(get_args(TraceEvent))
     for cls in (BlockStarted, BlockEnded, TurnStarted, TurnEnded, ToolCalled,
-                ToolReturned, ThrashingDetected, RollbackPerformed, LLMUsage):
+                ToolReturned, ThrashingDetected, RollbackPerformed,
+                WorkspaceUnchanged, LLMUsage):
         assert cls in members
 
 

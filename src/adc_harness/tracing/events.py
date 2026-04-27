@@ -168,9 +168,31 @@ class RollbackPerformed:
     wallclock_iso: str = ""
 
 
-# Re-export LLMUsage as the 9th TraceEvent variant — its definition lives in
-# ``llm_usage.py`` because it is the benchmark-critical event with a richer
-# constructor surface.
+# ADC-IMPLEMENTS: adc-harness-tracing-dm-01
+@dataclass(frozen=True, slots=True)
+class WorkspaceUnchanged:
+    """Emitted when consecutive turns produce identical workspace content hashes.
+
+    Phase 8.5.2 observability: lets a benchmark consumer see workspace
+    stagnation independent of the thrashing breaker firing. The two-signal
+    AND in :func:`adc_harness.circuit_breakers.detect_thrashing` requires
+    BOTH similar errors AND stagnant workspace; this event fires when the
+    workspace-stagnation half is true regardless of whether the breaker
+    ultimately fires (e.g., when error traces vary, the breaker holds back
+    but the trace still records that the worker stopped writing files).
+    """
+
+    block_id: str = ""
+    turn_index: int = 0
+    workspace_hash: str = ""
+    event_type: str = "workspace_unchanged"
+    event_schema_version: str = "1.0"
+    wallclock_iso: str = ""
+
+
+# Re-export LLMUsage as one of the TraceEvent variants — its definition lives
+# in ``llm_usage.py`` because it is the benchmark-critical event with a
+# richer constructor surface.
 TraceEvent = Union[
     BlockStarted,
     BlockEnded,
@@ -180,6 +202,7 @@ TraceEvent = Union[
     ToolReturned,
     ThrashingDetected,
     RollbackPerformed,
+    WorkspaceUnchanged,
     LLMUsage,
 ]
 """The Coproduct of all trace event variants. Match exhaustively or raise."""
@@ -195,6 +218,7 @@ _VARIANT_BY_EVENT_TYPE = {
     "tool_returned": ToolReturned,
     "thrashing_detected": ThrashingDetected,
     "rollback_performed": RollbackPerformed,
+    "workspace_unchanged": WorkspaceUnchanged,
     "llm_usage": LLMUsage,
 }
 
@@ -228,6 +252,7 @@ __all__ = [
     "ToolReturned",
     "ThrashingDetected",
     "RollbackPerformed",
+    "WorkspaceUnchanged",
     "LLMUsage",
     "TraceEvent",
     "event_from_dict",

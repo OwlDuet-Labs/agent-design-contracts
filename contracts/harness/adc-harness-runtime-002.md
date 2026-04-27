@@ -45,36 +45,66 @@ The runtime is implemented as four pure modules under `src/adc_harness/`, each c
 ---
 
 ### [Algorithm: detect_thrashing] <adc-harness-runtime-algo-01>
-Trajectory entropy detector. Returns `True` when the worker has produced three near-identical error traces in a row, indicating a fixed-point degeneration that warrants `Escalation`.
+Trajectory entropy detector. Returns `True` when the worker has produced three near-identical error traces in a row **AND** the workspace content hash has not changed across those three turns — i.e., the worker is generating identical errors *without* changing the code that produces them. This is the actual fixed-point degeneration that warrants `Escalation`.
+
+**Phase 8.5.2 two-signal AND (rationale).** The original single-signal detector (error similarity only) produced false positives when the model was iterating productively but slowly — e.g., editing a SQLAlchemy file 5 different ways, all of which still hit `OperationalError: no such table: tasks`. The error trace was identical because the test ran first and crashed before reaching the new code; the workspace WAS changing (Claude was writing different code each turn). Single-signal thrashing fired and escalated a real-progress run. The two-signal AND requires BOTH error similarity AND workspace stagnation: the first signal says "the world looks the same"; the second says "and you didn't change anything to make it different." Together they are the Phase 8.2.2 amnesia signature, which is the correct fixed-point to escalate.
 
 **Inputs:**
 - `recent_errors: tuple[str, ...]` — Most recent error traces; only the last 3 are inspected.
+- `recent_workspace_hashes: tuple[str, ...] | None` — Most recent workspace content hashes per turn (one hash per turn captured AFTER tool dispatch + verification). Only the last 3 are inspected. Empty strings indicate "unable to compute" and are treated as unknown (do not contribute to stagnation). When `None` (legacy single-signal call shape), the algorithm degrades to error-similarity-only — preserving backwards compatibility with pre-8.5.2 callers and tests.
 
 **Algorithm:**
 ```
-def detect_thrashing(recent_errors: tuple[str, ...]) -> bool:
+def detect_thrashing(
+    recent_errors: tuple[str, ...],
+    recent_workspace_hashes: tuple[str, ...] | None = None,
+) -> bool:
   if len(recent_errors) < 3:
     return False
-  last3 = recent_errors[-3:]
-  sim_ab = ratio(last3[0], last3[1])
-  sim_bc = ratio(last3[1], last3[2])
-  return sim_ab > 0.85 and sim_bc > 0.85
+  last3_errors = recent_errors[-3:]
+  sim_ab = ratio(last3_errors[0], last3_errors[1])
+  sim_bc = ratio(last3_errors[1], last3_errors[2])
+  error_signal = sim_ab > 0.85 and sim_bc > 0.85
+  if not error_signal:
+    return False
+  # Backwards-compat: legacy callers pass no hashes — return on error signal.
+  if recent_workspace_hashes is None:
+    return True
+  if len(recent_workspace_hashes) < 3:
+    return False
+  last3_hashes = recent_workspace_hashes[-3:]
+  if not any(last3_hashes):  # all empty → unknown → conservative False
+    return False
+  return len(set(last3_hashes)) == 1
 ```
 
 Where `ratio(a, b) = 1 - levenshtein(a, b) / max(len(a), len(b))`.
 
 **Threshold:** `0.85` — chosen because empirically real progress changes at least ~15% of the trace text (line numbers, error positions, message wording); below this delta the worker is making cosmetic edits without resolving the underlying type mismatch.
 
+**Workspace hash mechanism.** Computed by `[Tool: WorkspaceManager] <adc-harness-core-tool-03>`'s sibling `compute_workspace_hash(repo_root, sandbox)` — wraps `git stash create -u` (factors in untracked changes, no side effects) and falls back to the HEAD SHA when the tree is clean. Two successive calls between which no file changed return the same SHA; any net write yields a different SHA. Failure returns `""` (treated as unknown by the detector).
+
 **Edge Cases:**
 - Fewer than 3 errors → `False` (insufficient evidence).
-- Empty strings → treated as identical (ratio = 1.0); 3 empty errors in a row implies the success_command silently succeeded and was misclassified — caller MUST audit.
+- Fewer than 3 hashes when caller passes a non-`None` tuple → `False` (insufficient stagnation evidence).
+- All three recorded hashes empty → `False` (compute_workspace_hash failed; degrade conservatively rather than fire on missing observability).
+- Empty error strings → treated as identical (ratio = 1.0); 3 empty errors in a row implies the success_command silently succeeded and was misclassified — caller MUST audit.
+
+**Companion event.** `MorphismEvaluator` emits a `WorkspaceUnchanged` `TraceEvent` (see `adc-harness-tracing-007.md` `[DataModel: TraceEvent]`) whenever consecutive turns produce identical workspace hashes. This surfaces the stagnation signal independently of the breaker firing — useful when error traces vary but the workspace is stagnant (the breaker holds back; the trace records the half-signal for analysis).
 
 **Parity:**
-- **Implementation Scope:** `src/adc_harness/circuit_breakers.py::detect_thrashing`
+- **Implementation Scope:** `src/adc_harness/circuit_breakers.py::detect_thrashing`, `src/adc_harness/state.py::compute_workspace_hash`, `src/adc_harness/worker.py` (loop wiring + `WorkspaceUnchanged` emission)
 - **Tests:**
   - `tests/test_breakers.py::test_thrashing_detected_on_identical_errors`
   - `tests/test_breakers.py::test_no_thrashing_below_threshold`
   - `tests/test_breakers.py::test_no_thrashing_under_three_samples`
+  - `tests/test_breakers.py::test_detect_thrashing_requires_both_signals`
+  - `tests/test_breakers.py::test_thrashing_false_when_workspace_changes_even_if_errors_similar`
+  - `tests/test_breakers.py::test_thrashing_true_when_both_signals_fire`
+  - `tests/test_breakers.py::test_thrashing_backwards_compat_when_hashes_none`
+  - `tests/test_state.py::test_compute_workspace_hash_changes_on_file_write`
+  - `tests/test_state.py::test_compute_workspace_hash_stable_when_unchanged`
+  - `tests/test_worker.py::test_evaluator_passes_workspace_hashes_to_thrashing_detector`
 
 ### [Tool: yield_to_architect] <adc-harness-runtime-tool-01>
 A tool exposed to the LLM worker that lets it explicitly emit the `Escalation` Coproduct variant. When the model recognizes the task is under-specified or out-of-scope, calling this tool is the typed alternative to looping on bad attempts. The tool name retains the legacy `_to_architect` suffix; the actual recipient of the escalation is the `HarnessManager` agent (see `adc-harness-manager-004.md`), which triages the reason and either mutates the contract or surfaces to a human.

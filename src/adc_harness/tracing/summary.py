@@ -31,6 +31,7 @@ from .events import (
     TraceEvent,
     TurnEnded,
     TurnStarted,
+    WorkspaceUnchanged,
 )
 from .replay import RunTimeline
 
@@ -159,6 +160,12 @@ def summarize(
                 thrashing_event_count += 1
             case RollbackPerformed():
                 rollback_count += 1
+            case WorkspaceUnchanged():
+                # Observability-only signal; not aggregated into a metric in
+                # v1. The event itself is preserved on the timeline so a
+                # bench consumer that needs it can compute a per-block
+                # stagnation score by counting events on RunTimeline.
+                pass
             case LLMUsage(
                 model=model,
                 input_tokens=in_tokens,

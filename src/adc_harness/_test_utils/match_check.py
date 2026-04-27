@@ -50,6 +50,7 @@ DEFAULT_VARIANT_REGISTRY: dict[str, tuple[str, ...]] = {
         "ToolReturned",
         "ThrashingDetected",
         "RollbackPerformed",
+        "WorkspaceUnchanged",
         "LLMUsage",
     ),
 }

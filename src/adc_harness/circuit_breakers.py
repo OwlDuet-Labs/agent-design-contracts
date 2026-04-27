@@ -62,19 +62,69 @@ def _ratio(a: str, b: str) -> float:
 
 
 # ADC-IMPLEMENTS: adc-harness-runtime-algo-01
-def detect_thrashing(recent_errors: tuple[str, ...]) -> bool:
-    """Return ``True`` iff the last three error traces are pairwise > 0.85 similar.
+def detect_thrashing(
+    recent_errors: tuple[str, ...],
+    recent_workspace_hashes: tuple[str, ...] | None = None,
+) -> bool:
+    """Return ``True`` iff the last three turns show BOTH error similarity AND workspace stagnation.
 
-    Fewer than three samples → ``False`` (insufficient evidence).
-    Three empty strings → ratio 1.0 across the board → ``True`` (per contract,
-    the caller is responsible for auditing this case).
+    Phase 8.5.2 two-signal AND:
+
+    1. **Error similarity** (existing): pairwise Levenshtein-derived similarity
+       of the last 3 error traces is > 0.85.
+    2. **Workspace stagnation** (new): the last 3 workspace content hashes are
+       all equal — i.e., the worker's tool calls produced no NET file change
+       across those turns.
+
+    Both signals must fire to declare thrashing. Rationale: identical error
+    text alone is noisy when the model is doing real work that just isn't
+    enough to escape the failure category (e.g., editing the same SQLAlchemy
+    file 5 different ways, all of which still hit ``no such table: tasks``).
+    Workspace stagnation alone is also noisy — sometimes the model is reading
+    files for context. Both together = "no progress and no change," the
+    Phase 8.2.2 amnesia signature, which is the actual fixed-point we want
+    to escalate.
+
+    Fewer than three error samples → ``False`` (insufficient evidence).
+
+    **Backwards compatibility:** when ``recent_workspace_hashes`` is ``None``
+    (the legacy single-signal call shape used by every pre-Phase-8.5.2 test),
+    the algorithm falls back to error-similarity-only — so existing tests and
+    callers that haven't been updated to pass workspace hashes keep their
+    semantics. New production call-sites (``MorphismEvaluator``) MUST pass
+    both arguments.
+
+    Three empty strings → ratio 1.0 across the board → still ``True`` only if
+    workspace stagnation is also detected (or in legacy mode where stagnation
+    is not checked); per contract the caller is responsible for auditing this.
     """
     if len(recent_errors) < 3:
         return False
-    last3 = recent_errors[-3:]
-    sim_ab = _ratio(last3[0], last3[1])
-    sim_bc = _ratio(last3[1], last3[2])
-    return sim_ab > THRASHING_THRESHOLD and sim_bc > THRASHING_THRESHOLD
+    last3_errors = recent_errors[-3:]
+    sim_ab = _ratio(last3_errors[0], last3_errors[1])
+    sim_bc = _ratio(last3_errors[1], last3_errors[2])
+    error_signal = sim_ab > THRASHING_THRESHOLD and sim_bc > THRASHING_THRESHOLD
+    if not error_signal:
+        return False
+    # Backwards-compat path: legacy callers pass no workspace hashes — return
+    # on error signal alone, preserving the original single-signal contract.
+    if recent_workspace_hashes is None:
+        return True
+    # Two-signal AND: workspace stagnation requires the last 3 hashes all
+    # equal. Fewer than 3 hashes means we don't have evidence of stagnation
+    # yet — degrade to "no thrashing" rather than fire on partial signal.
+    if len(recent_workspace_hashes) < 3:
+        return False
+    last3_hashes = recent_workspace_hashes[-3:]
+    # Empty-string hashes (compute_workspace_hash failed) are treated as
+    # "unknown" — they neither contribute to stagnation nor block detection.
+    # If ALL 3 are empty we cannot determine stagnation; return False
+    # conservatively (don't escalate on missing observability).
+    non_empty = [h for h in last3_hashes if h]
+    if not non_empty:
+        return False
+    workspace_stagnant = len(set(last3_hashes)) == 1
+    return workspace_stagnant
 
 
 # ADC-IMPLEMENTS: adc-harness-runtime-tool-01

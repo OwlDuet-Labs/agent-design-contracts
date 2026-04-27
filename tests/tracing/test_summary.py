@@ -22,6 +22,7 @@ from src.adc_harness.tracing.events import (
     ToolReturned,
     TurnEnded,
     TurnStarted,
+    WorkspaceUnchanged,
 )
 from src.adc_harness.tracing.replay import RunTimeline
 from src.adc_harness.tracing.summary import TraceSummary, summarize
@@ -125,7 +126,10 @@ def test_summarize_records_outcome_from_last_block_ended() -> None:
 
 
 def test_summarize_walks_all_variants() -> None:
-    """Make sure summarize matches all 9 TraceEvent variants without raising."""
+    """Make sure summarize matches all 10 TraceEvent variants without raising.
+
+    Phase 8.5.2: cardinality grew from 9 to 10 with WorkspaceUnchanged.
+    """
     events = (
         BlockStarted(),
         BlockEnded(outcome_kind="proof_success"),
@@ -135,6 +139,7 @@ def test_summarize_walks_all_variants() -> None:
         ToolReturned(),
         ThrashingDetected(),
         RollbackPerformed(),
+        WorkspaceUnchanged(),
         LLMUsage(),
     )
     summary = summarize(RunTimeline(events=events))

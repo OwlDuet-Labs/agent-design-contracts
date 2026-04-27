@@ -18,12 +18,16 @@ from src.adc_harness._test_utils.match_check import (
 
 # adc-harness-tracing-test-05
 def test_default_registry_has_trace_event() -> None:
-    """The default registry knows about TraceEvent's 9 variants."""
+    """The default registry knows about TraceEvent's 10 variants.
+
+    Phase 8.5.2: the cardinality grew from 9 to 10 with the addition of
+    ``WorkspaceUnchanged`` (companion to the two-signal thrashing detector).
+    """
     assert "TraceEvent" in DEFAULT_VARIANT_REGISTRY
     expected = {
         "BlockStarted", "BlockEnded", "TurnStarted", "TurnEnded",
         "ToolCalled", "ToolReturned", "ThrashingDetected", "RollbackPerformed",
-        "LLMUsage",
+        "WorkspaceUnchanged", "LLMUsage",
     }
     assert set(DEFAULT_VARIANT_REGISTRY["TraceEvent"]) == expected
 

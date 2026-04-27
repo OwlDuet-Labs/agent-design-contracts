@@ -24,6 +24,7 @@ from .events import (
     TraceEvent,
     TurnEnded,
     TurnStarted,
+    WorkspaceUnchanged,
     event_from_dict,
 )
 from .llm_usage import (
@@ -45,6 +46,7 @@ __all__ = [
     "ToolReturned",
     "ThrashingDetected",
     "RollbackPerformed",
+    "WorkspaceUnchanged",
     "LLMUsage",
     "TraceEvent",
     "event_from_dict",

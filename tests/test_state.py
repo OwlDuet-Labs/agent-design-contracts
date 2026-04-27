@@ -17,7 +17,11 @@ import subprocess
 import pytest
 
 from src.adc_harness.sandbox import SandboxedEnvironment
-from src.adc_harness.state import WorkspaceCorruptedError, WorkspaceManager
+from src.adc_harness.state import (
+    WorkspaceCorruptedError,
+    WorkspaceManager,
+    compute_workspace_hash,
+)
 
 
 def _git(*args: str, cwd: str) -> subprocess.CompletedProcess:
@@ -157,3 +161,78 @@ def test_commit_empty_message_raises(tmp_path) -> None:
     workspace = _init_repo(tmp_path)
     with pytest.raises(WorkspaceCorruptedError):
         workspace.commit("")
+
+
+# -----------------------------------------------------------------------------
+# Phase 8.5.2 — compute_workspace_hash
+# adc-harness-runtime-algo-01 (companion to detect_thrashing two-signal AND)
+# -----------------------------------------------------------------------------
+
+
+def test_compute_workspace_hash_stable_when_unchanged(tmp_path) -> None:
+    """Two successive hash computations on an unmodified tree return the same SHA.
+
+    On a clean tree, the SHA-256 digest is computed from HEAD SHA + an
+    empty porcelain output → deterministic across calls.
+    """
+    workspace = _init_repo(tmp_path)
+    h1 = compute_workspace_hash(workspace.repo_root, workspace.sandbox)
+    h2 = compute_workspace_hash(workspace.repo_root, workspace.sandbox)
+    assert h1 == h2
+    assert h1  # non-empty
+
+
+def test_compute_workspace_hash_changes_on_file_write(tmp_path) -> None:
+    """Writing a new (untracked) file changes the workspace hash.
+
+    The chosen mechanism (porcelain + per-file hash-object) sees untracked
+    files via ``-uall``; a fresh write yields a distinct content signature
+    in the digest.
+    """
+    workspace = _init_repo(tmp_path)
+    h_before = compute_workspace_hash(workspace.repo_root, workspace.sandbox)
+    (tmp_path / "new_file.txt").write_text("fresh content\n")
+    h_after = compute_workspace_hash(workspace.repo_root, workspace.sandbox)
+    assert h_before != h_after
+    assert h_after  # non-empty
+    # Cleaning up the file restores the prior hash (clean tree again).
+    (tmp_path / "new_file.txt").unlink()
+    h_restored = compute_workspace_hash(workspace.repo_root, workspace.sandbox)
+    assert h_restored == h_before
+
+
+def test_compute_workspace_hash_changes_on_modification(tmp_path) -> None:
+    """Modifying a tracked file changes the workspace hash."""
+    workspace = _init_repo(tmp_path)
+    h_before = compute_workspace_hash(workspace.repo_root, workspace.sandbox)
+    (tmp_path / "seed.txt").write_text("MODIFIED CONTENT\n")
+    h_after = compute_workspace_hash(workspace.repo_root, workspace.sandbox)
+    assert h_before != h_after
+
+
+def test_compute_workspace_hash_changes_on_content_only_edit(tmp_path) -> None:
+    """Same filename, different content → different hash.
+
+    Catches the failure mode where porcelain alone (just status codes +
+    paths) would collide because the path didn't change. The per-file
+    hash-object step ensures content is part of the digest.
+    """
+    workspace = _init_repo(tmp_path)
+    new_path = tmp_path / "edit_me.txt"
+    new_path.write_text("version-1\n")
+    h_v1 = compute_workspace_hash(workspace.repo_root, workspace.sandbox)
+    new_path.write_text("version-2\n")
+    h_v2 = compute_workspace_hash(workspace.repo_root, workspace.sandbox)
+    assert h_v1 != h_v2
+
+
+def test_compute_workspace_hash_returns_empty_on_non_repo(tmp_path) -> None:
+    """A non-git directory yields empty string, not an exception.
+
+    The detector treats empty as 'unknown' and degrades gracefully — that
+    is the documented failure mode for this observability primitive.
+    """
+    non_repo = tmp_path / "not-a-repo"
+    non_repo.mkdir()
+    h = compute_workspace_hash(str(non_repo), SandboxedEnvironment())
+    assert h == ""
