@@ -266,7 +266,9 @@ def evaluate_morphism(block: SequenceStep, contract: ADCContract) -> Computation
   context = build_initial_context(block, contract)
   recent_errors: list[str] = []
 
-  for turn in range(MAX_TURNS):
+  # Phase 8.5.4: per-step override wins; default 20.
+  effective_max_turns = block.max_turns if block.max_turns > 0 else MAX_TURNS
+  for turn in range(effective_max_turns):
     # Bottom-Anchoring: pop and re-append global_rules so they sit in the recency window
     context = bottom_anchor_global_rules(context, contract.global_rules)
 
@@ -301,19 +303,20 @@ def evaluate_morphism(block: SequenceStep, contract: ADCContract) -> Computation
 
     context.append(format_failure_for_next_turn(outcome))
 
-  # Exhausted MAX_TURNS without resolution: typed mismatch, not an exception
+  # Exhausted effective_max_turns without resolution: typed mismatch, not an exception
   return TypeMismatch(
     step_id=block.step_id,
     trace=concat_traces(recent_errors[-3:], ""),
     failed_command=block.success_command,
-    turn_count=MAX_TURNS,
+    turn_count=effective_max_turns,
   )
 ```
 
 **Invariants:**
 - The function MUST return a value of type `ComputationResult`. It MUST NOT raise across this boundary; internal exceptions MUST be caught and converted to `TypeMismatch` or `Escalation`.
 - `bottom_anchor_global_rules` MUST be called every turn — never cached, never skipped.
-- The loop is bounded by `MAX_TURNS` (default 12); exhaustion is a typed mismatch, not an infinite loop.
+- The loop is bounded by `effective_max_turns = block.max_turns or self.max_turns` (Phase 8.5.4). The class-level default is `MAX_TURNS = 20` (was 12 prior to Phase 8.5.4 — the v5 sweep showed productive coding work consistently needing 14-18 turns). Exhaustion is a typed mismatch, not an infinite loop. The three-signal thrashing detector (`detect_thrashing`) is the bound that matters for runaway loops; `MAX_TURNS` is a backstop for productive-but-slow runs.
+- Per-step override: `SequenceStep.max_turns > 0` wins over the worker's class-level default. `0` (the SequenceStep default) means "use the worker default". Mirrors the `max_tokens` per-step pattern.
 
 **Parity:**
 - **Implementation Scope:** `src/adc_harness/worker.py::MorphismEvaluator.evaluate_morphism`
@@ -323,6 +326,8 @@ def evaluate_morphism(block: SequenceStep, contract: ADCContract) -> Computation
   - `tests/test_worker.py::test_evaluate_returns_escalation_on_thrashing`
   - `tests/test_worker.py::test_explicit_yield_returns_escalation`
   - `tests/test_worker.py::test_global_rules_re_anchored_each_turn`
+  - `tests/test_worker.py::test_default_max_turns_is_20`
+  - `tests/test_worker.py::test_max_turns_per_step_override`
 
 ### [Algorithm: Bottom-Anchoring of Global Rules] <adc-harness-runtime-algo-03>
 Long contexts attenuate early constraints. Bottom-Anchoring guarantees the inviolable `global_rules` block sits inside the model's recency window every turn, regardless of how many tool-result messages have accumulated.
@@ -460,7 +465,7 @@ pytest tests/test_worker.py
 **Pass Criteria:**
 - Given a fake LLM client that produces a passing implementation on turn 1, `evaluate_morphism` returns `ProofSuccess`.
 - Given a fake client that loops on identical errors, `evaluate_morphism` returns `Escalation(reason="thrashing_detected")` within 3 turns.
-- Given a fake client that exhausts `MAX_TURNS` without success, `evaluate_morphism` returns `TypeMismatch(turn_count=MAX_TURNS)`.
+- Given a fake client that exhausts `effective_max_turns` without success, `evaluate_morphism` returns `TypeMismatch(turn_count=effective_max_turns)`.
 - Given a fake client that calls `yield_to_architect`, `evaluate_morphism` returns `Escalation(reason="explicit_yield:...")`.
 - The global-rules message appears exactly once and is the last message in the assembled context on every turn.
 

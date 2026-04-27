@@ -50,8 +50,22 @@ from .tracing import (
 from .verifier import CumulativeVerifier, VerifierOutcome
 
 
-MAX_TURNS: int = 12
-"""Maximum LLM turns before exhaustion-as-TypeMismatch per the contract."""
+MAX_TURNS: int = 20
+"""Maximum LLM turns before exhaustion-as-TypeMismatch per the contract.
+
+Phase 8.5.4: bumped 12 → 20. Tasks 2-3 (cli-tool, file-converter) of the
+v5 sweep exhausted the prior 12-turn ceiling without thrashing — they were
+making productive progress turn-over-turn but ran out of headroom. With the
+Phase 8.4 file-presence pre-check + Phase 8.5 verification cadence, real
+coding work needs ~14-18 turns; 20 gives a safety margin without
+unboundedness. The three-signal thrashing detector is the bound that matters
+for runaway loops; MAX_TURNS is a backstop for productive-but-slow runs.
+
+Per-step override: ``SequenceStep.max_turns > 0`` wins over this default
+(see ``MorphismEvaluator._evaluate``). ``0`` (the SequenceStep default)
+means "use the worker's class-level ``max_turns``", which itself defaults
+to this constant.
+"""
 
 
 GLOBAL_RULES_TAG: str = "__adc_global_rules__"
@@ -396,7 +410,12 @@ class MorphismEvaluator:
             self.workspace.repo_root, self.sandbox
         )
 
-        for turn in range(self.max_turns):
+        # Phase 8.5.4: per-step max_turns override. ``block.max_turns > 0``
+        # wins over the worker's class-level default; ``0`` (the SequenceStep
+        # default) means "use the worker default". Mirrors the Phase 8.5.1
+        # max_tokens pattern.
+        effective_max_turns = block.max_turns if block.max_turns > 0 else self.max_turns
+        for turn in range(effective_max_turns):
             turn_started_at = time.time()
             self.tracer.emit(
                 TurnStarted(
@@ -600,7 +619,7 @@ class MorphismEvaluator:
             step_id=block.step_id,
             trace=_concat_traces(recent_errors[-3:], ""),
             failed_command=block.success_command,
-            turn_count=self.max_turns,
+            turn_count=effective_max_turns,
         )
 
     def _emit_turn_ended(

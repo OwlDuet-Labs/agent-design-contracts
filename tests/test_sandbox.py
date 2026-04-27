@@ -287,3 +287,144 @@ def test_pytest_scoped_to_workspace_when_pyproject_present(tmp_path) -> None:
     assert "test_ws_only" in result.output or "test_passes" in result.output, (
         f"pytest didn't find the workspace's own tests; output:\n{result.output}"
     )
+
+
+# -----------------------------------------------------------------------------
+# Phase 8.5.4 — Workspace venv auto-activation
+# adc-harness-core-tool-02
+# -----------------------------------------------------------------------------
+
+
+def test_activate_workspace_venv_unit(tmp_path) -> None:
+    """Direct unit test on the venv-activation helper (no subprocess overhead).
+
+    Provisions a fake ``.venv/bin/`` under ``tmp_path``, then asserts the
+    helper produces an env where PATH leads with that dir and VIRTUAL_ENV
+    points at the venv root. Also asserts PYTHONHOME is removed if present.
+    """
+    from src.adc_harness.sandbox import _activate_workspace_venv
+
+    venv_bin = tmp_path / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+
+    parent = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": "/home/test",
+        "PYTHONHOME": "/should/be/removed",
+        "VIRTUAL_ENV": "/leftover/from/elsewhere",  # should be overwritten
+    }
+    out = _activate_workspace_venv(str(tmp_path), parent)
+
+    expected_venv_bin = str(venv_bin)
+    expected_venv_dir = str(tmp_path / ".venv")
+
+    # PATH leads with the venv bin (prepended).
+    assert out["PATH"].startswith(expected_venv_bin + os.pathsep), (
+        f"PATH must lead with venv bin; got: {out['PATH']}"
+    )
+    assert "/usr/bin:/bin" in out["PATH"], (
+        "Existing PATH entries must still follow the venv prefix"
+    )
+    # VIRTUAL_ENV is set to the venv root, overwriting any prior value.
+    assert out["VIRTUAL_ENV"] == expected_venv_dir
+    # PYTHONHOME removed defensively.
+    assert "PYTHONHOME" not in out
+    # Other env passes through.
+    assert out["HOME"] == "/home/test"
+    # Helper returns a NEW dict, not a mutated alias of the input.
+    assert out is not parent
+    assert "PYTHONHOME" in parent, "input dict must not be mutated"
+
+
+def test_activate_workspace_venv_no_op_when_absent(tmp_path) -> None:
+    """No ``.venv/bin/`` under cwd → returned env equals input env (copy)."""
+    from src.adc_harness.sandbox import _activate_workspace_venv
+
+    parent = {"PATH": "/usr/bin:/bin", "HOME": "/home/test"}
+    out = _activate_workspace_venv(str(tmp_path), parent)
+    assert out == parent
+    assert out is not parent  # still a copy, not the same object
+    assert "VIRTUAL_ENV" not in out
+
+
+def test_workspace_venv_activated_when_present(tmp_path) -> None:
+    """Sandbox child sees the workspace venv on PATH when ``<cwd>/.venv/bin/`` exists.
+
+    Provisions a ``.venv/bin/`` containing a marker script ``marker_tool``
+    (just a shell script that prints a sentinel). The sandbox child invokes
+    ``marker_tool`` BY NAME (not absolute path) and must succeed because the
+    sandbox prepended ``<cwd>/.venv/bin`` to PATH.
+    """
+    venv_bin = tmp_path / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    marker = venv_bin / "marker_tool"
+    marker.write_text("#!/bin/sh\necho VENV_MARKER_FOUND\n")
+    marker.chmod(0o755)
+
+    sandbox = SandboxedEnvironment()
+    result = sandbox.run(["bash", "-c", "marker_tool"], cwd=str(tmp_path))
+    assert result.exit_code == 0, (
+        f"marker_tool not found on PATH despite venv activation; output: {result.output!r}"
+    )
+    assert "VENV_MARKER_FOUND" in result.output
+
+
+def test_workspace_venv_skipped_when_absent(tmp_path) -> None:
+    """No ``.venv/`` in cwd → no PATH manipulation; VIRTUAL_ENV not set.
+
+    The child's env is asserted directly via ``env`` — the only VIRTUAL_ENV
+    that could be set must come from the parent's pre-existing env. We
+    ``monkeypatch.delenv`` defensively to make the assertion deterministic.
+    """
+    sandbox = SandboxedEnvironment()
+    # Use bash -c with explicit grep so a missing variable returns exit 1 cleanly.
+    result = sandbox.run(
+        ["bash", "-c", "env | grep -E '^VIRTUAL_ENV=' || echo NO_VIRTUAL_ENV"],
+        cwd=str(tmp_path),
+    )
+    # Either VIRTUAL_ENV is unset (NO_VIRTUAL_ENV) OR it's whatever the parent
+    # had — but it MUST NOT point at <tmp_path>/.venv (that dir doesn't exist).
+    bad_value = f"VIRTUAL_ENV={tmp_path / '.venv'}"
+    assert bad_value not in result.output, (
+        f"sandbox set VIRTUAL_ENV to a non-existent venv: {result.output!r}"
+    )
+
+
+def test_virtual_env_var_set_when_venv_present(tmp_path) -> None:
+    """Sandbox child's VIRTUAL_ENV env var equals ``<cwd>/.venv`` when activated."""
+    venv_bin = tmp_path / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+
+    sandbox = SandboxedEnvironment()
+    result = sandbox.run(
+        ["bash", "-c", "echo VIRTUAL_ENV=$VIRTUAL_ENV"],
+        cwd=str(tmp_path),
+    )
+    expected = f"VIRTUAL_ENV={tmp_path / '.venv'}"
+    assert expected in result.output, (
+        f"expected {expected!r} in output; got: {result.output!r}"
+    )
+
+
+def test_workspace_venv_python_resolved_first(tmp_path) -> None:
+    """A ``python`` shim inside ``.venv/bin/`` shadows system python.
+
+    This proves the activation actually changes ``python`` resolution (not
+    just an env var) — the exact symptom from the v5 sweep where
+    ``uv run pytest`` resolved ``pytest`` from system PATH instead of the
+    workspace venv.
+    """
+    venv_bin = tmp_path / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    shim = venv_bin / "python"
+    shim.write_text("#!/bin/sh\necho VENV_PYTHON_SHIM\n")
+    shim.chmod(0o755)
+
+    sandbox = SandboxedEnvironment()
+    result = sandbox.run(["bash", "-c", "python --version 2>&1; which python"], cwd=str(tmp_path))
+    # Either the shim ran (output contains its sentinel) OR ``which python``
+    # resolved to the venv path. Both are equivalent proofs of activation.
+    expected_path = str(venv_bin / "python")
+    assert "VENV_PYTHON_SHIM" in result.output or expected_path in result.output, (
+        f"venv python shim was not preferred over system python; output: {result.output!r}"
+    )

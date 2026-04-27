@@ -43,6 +43,14 @@ class SequenceStep:
     Use this for steps known to need long single-turn outputs (multi-file
     code generation) without raising the global ceiling and paying for
     saturated calls on every step.
+
+    ``max_turns`` (Phase 8.5.4) is an optional per-step override of the
+    ``MorphismEvaluator.max_turns`` ceiling. ``0`` (the default) means "use
+    the worker default" (which itself defaults to ``MAX_TURNS = 20``). A
+    positive value bounds the loop for THIS step only. Mirrors the
+    ``max_tokens`` pattern; useful for steps known to need extra iteration
+    (e.g. multi-file refactors) or, conversely, tight steps that should
+    fail fast.
     """
 
     step_id: str = ""
@@ -52,6 +60,7 @@ class SequenceStep:
     success_command: str = ""
     expected_outputs: tuple[pathlib.Path, ...] = ()
     max_tokens: int = 0
+    max_turns: int = 0
 
 
 # ADC-IMPLEMENTS: adc-harness-core-datamodel-01
@@ -106,6 +115,15 @@ class ADCContract:
                 max_tokens = 0
             if max_tokens < 0:
                 max_tokens = 0
+            # Phase 8.5.4: optional per-step max_turns override. ``0`` (and
+            # the absent-key path) means "use the worker default".
+            max_turns_raw = item.get("max_turns", 0) or 0
+            try:
+                max_turns = int(max_turns_raw)
+            except (TypeError, ValueError):
+                max_turns = 0
+            if max_turns < 0:
+                max_turns = 0
             steps.append(
                 SequenceStep(
                     step_id=str(item.get("step_id", "") or ""),
@@ -115,6 +133,7 @@ class ADCContract:
                     success_command=str(item.get("success_command", "") or ""),
                     expected_outputs=tuple(pathlib.Path(str(p)) for p in outputs_raw),
                     max_tokens=max_tokens,
+                    max_turns=max_turns,
                 )
             )
         return cls(intent=intent, global_rules=global_rules, sequence=tuple(steps))

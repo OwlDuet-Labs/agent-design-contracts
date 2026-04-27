@@ -101,8 +101,9 @@ A single ordered step in an `ADCContract.sequence`.
 - `success_command: str` — Shell command whose exit-0 status proves the step's local invariant
 - `expected_outputs: tuple[pathlib.Path, ...]` — File paths (relative to repo root) that this step MUST create or modify. Defaults to `()` (no presence check; backwards compatible). When non-empty, `CumulativeVerifier.verify` runs a per-step file-presence check BEFORE the `success_command` — each path must exist AND have an `mtime` strictly greater than the recorded `step_started_at` monotonic timestamp. This closes the Phase 8.3 loophole where steps with broad `success_command` (e.g., `pytest tests/ -q`) could trivially pass on artifacts created by earlier steps without doing any work themselves.
 - `max_tokens: int` — Optional per-step override of the LLM client's `max_tokens` ceiling (Phase 8.5.1). Defaults to `0` (= "use the client default", currently 16000 for `AnthropicClient`). When `> 0`, the worker forwards it to `client.generate(context, tools, max_tokens=N)` for THIS step only. Use for steps known to need a wide single-turn output ceiling (multi-file code generation) without raising the global default. Pricing is per emitted token, so the override only costs more on calls that actually need the headroom. `from_yaml` defensively normalizes negative or non-int values back to `0`.
+- `max_turns: int` — Optional per-step override of the `MorphismEvaluator.max_turns` ceiling (Phase 8.5.4). Defaults to `0` (= "use the worker default", currently `MAX_TURNS = 20`). When `> 0`, the worker uses it as the loop bound for THIS step only. Mirrors the `max_tokens` pattern. `from_yaml` defensively normalizes negative or non-int values back to `0`.
 
-**Functional Design Note:** `expected_outputs=()` and `max_tokens=0` are identity values (no presence check / use client default), preserving backwards compatibility with all pre-Phase-8.4 contracts. Tuple-of-`Path` keeps the field immutable and frozen.
+**Functional Design Note:** `expected_outputs=()`, `max_tokens=0`, and `max_turns=0` are identity values (no presence check / use client default / use worker default), preserving backwards compatibility with all pre-Phase-8.4 contracts. Tuple-of-`Path` keeps the field immutable and frozen.
 
 **Parity:**
 - **Implementation Scope:** `src/adc_harness/domain.py::SequenceStep`
@@ -113,6 +114,9 @@ A single ordered step in an `ADCContract.sequence`.
   - `tests/test_domain.py::test_sequence_step_max_tokens_default_zero`
   - `tests/test_domain.py::test_sequence_step_round_trips_max_tokens`
   - `tests/test_domain.py::test_sequence_step_max_tokens_negative_clamped_to_zero`
+  - `tests/test_domain.py::test_sequence_step_max_turns_default_zero`
+  - `tests/test_domain.py::test_sequence_step_round_trips_max_turns`
+  - `tests/test_domain.py::test_sequence_step_max_turns_negative_clamped_to_zero`
   - `tests/test_worker.py::test_worker_forwards_step_max_tokens_to_client`
   - `tests/test_worker.py::test_worker_passes_none_when_step_has_no_override`
   - `tests/test_worker.py::test_worker_falls_back_when_legacy_client_lacks_max_tokens_kwarg`
@@ -197,14 +201,20 @@ The single I/O boundary for all subprocess execution. Enforces the Paranoid I/O 
 2. Enforce `timeout_s` via `select.select` with deadline arithmetic; on expiry, send SIGTERM, then SIGKILL after a 2-second grace.
 3. After capture, truncate combined output to the **last** 2000 characters. If truncation occurred, prepend `[…truncated N chars…]` to the returned string and set `truncated=True`.
 4. NEVER pass through the parent's `stdin`. NEVER tee output to the parent terminal.
+5. Scrub secret-shaped env names (`*_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, plus an explicit known-bad list including `ANTHROPIC_API_KEY` and friends) from the child's env (Phase 8.5.1 Fix D). PATH, HOME, LANG/LC_*, UV_*, and `VIRTUAL_ENV` pass through.
+6. **Workspace venv auto-activation (Phase 8.5.4):** when `<cwd>/.venv/bin/` exists, prepend it to PATH and set `VIRTUAL_ENV=<cwd>/.venv` in the child's env. This is the standard "activate the venv" semantic, applied as sandbox discipline so both worker tool calls and verifier `success_command` invocations see entrypoints (`python`, `pytest`) from the workspace venv before falling back to system PATH. `PYTHONHOME` is unset if present (defensive — PYTHONHOME defeats venv activation). When `.venv/bin/` is absent the env is unchanged. Keyed only on the well-known `.venv/bin/` directory layout shared by `python -m venv`, `uv venv`, and `virtualenv`; the harness layer remains Python-tooling-agnostic.
 
 **Parity:**
-- **Implementation Scope:** `src/adc_harness/sandbox.py::SandboxedEnvironment`
+- **Implementation Scope:** `src/adc_harness/sandbox.py::SandboxedEnvironment`, `src/adc_harness/sandbox.py::_activate_workspace_venv`
 - **Tests:**
   - `tests/test_sandbox.py::test_stdin_request_is_killed`
   - `tests/test_sandbox.py::test_output_truncated_to_bottom_2000`
   - `tests/test_sandbox.py::test_timeout_terminates_child`
   - `tests/test_sandbox.py::test_exit_code_propagated`
+  - `tests/test_sandbox.py::test_workspace_venv_activated_when_present`
+  - `tests/test_sandbox.py::test_workspace_venv_skipped_when_absent`
+  - `tests/test_sandbox.py::test_virtual_env_var_set_when_venv_present`
+  - `tests/test_sandbox.py::test_activate_workspace_venv_unit`
 
 ### [Tool: WorkspaceManager] <adc-harness-core-tool-03>
 The State Monad over the git working tree. Treats the filesystem as a Linear Type so failed evaluations cannot leak partial edits forward.

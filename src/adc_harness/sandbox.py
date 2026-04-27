@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import errno
 import os
+import pathlib
 import pty
 import select
 import signal
@@ -91,6 +92,73 @@ def _filter_env_for_child(parent_env: dict[str, str]) -> dict[str, str]:
     return filtered
 
 
+# -----------------------------------------------------------------------------
+# Phase 8.5.4 — Workspace venv auto-activation.
+# -----------------------------------------------------------------------------
+# When ``cwd`` contains a ``.venv/bin/`` directory, the sandbox prepends it to
+# PATH and sets ``VIRTUAL_ENV=<cwd>/.venv`` in the child's env. This is the
+# standard "activate the venv" semantic, applied as sandbox discipline rather
+# than per-call wrapper boilerplate.
+#
+# Motivation (Phase 8.5 v5 sweep): the iterate-bench adapter pre-provisions
+# ``workspace/.venv`` via ``uv venv && uv sync``. The LLM then ``uv add``'s
+# packages into it. But the verifier's ``uv run pytest`` invocations and the
+# worker's bash tool calls inherited PATH from the harness CLI's parent env,
+# which did NOT include the workspace venv. ``uv run`` resolved entrypoints
+# (e.g. ``pytest``) from system PATH (Python 3.14 globally) instead of the
+# workspace venv (Python 3.12), causing ``ModuleNotFoundError: No module
+# named 'bs4'`` even though ``uv add bs4`` had succeeded in turn 1.
+#
+# Auto-activation here fixes both the worker tool-call path and the verifier
+# success_command path with a single code change. The harness layer remains
+# Python-tooling-agnostic; auto-activation is keyed only on the well-known
+# ``.venv/bin/`` directory layout convention shared by ``python -m venv``,
+# ``uv venv``, and ``virtualenv``.
+
+_VENV_DIR_NAME: str = ".venv"
+_VENV_BIN_SUBDIR: str = "bin"  # POSIX; Windows uses "Scripts" but harness is Unix-only.
+
+
+def _activate_workspace_venv(cwd: str, env: dict[str, str]) -> dict[str, str]:
+    """Return a copy of ``env`` with workspace ``.venv`` activated, if present.
+
+    When ``<cwd>/.venv/bin/`` exists:
+      - PATH gets ``<cwd>/.venv/bin`` prepended (so ``python``, ``pytest``,
+        and any other entrypoint resolves to the venv first).
+      - ``VIRTUAL_ENV`` is set to ``<cwd>/.venv`` (the activation marker that
+        ``uv run`` and other tools honor for venv selection).
+      - ``PYTHONHOME`` is removed if present (defensive: PYTHONHOME overrides
+        the venv's Python lookup and would defeat activation; the activation
+        convention is "no PYTHONHOME inside a venv").
+
+    No-op when ``.venv/bin/`` is absent — the returned dict is identical to
+    the input (a copy, never the same object). This preserves the behavior
+    for callers that have not provisioned a venv.
+
+    Returns a NEW dict so the caller can mutate freely; never modifies the
+    input.
+    """
+    activated = dict(env)
+    venv_dir = pathlib.Path(cwd) / _VENV_DIR_NAME
+    venv_bin = venv_dir / _VENV_BIN_SUBDIR
+    if not venv_bin.is_dir():
+        return activated
+    venv_bin_str = str(venv_bin)
+    venv_dir_str = str(venv_dir)
+    # Prepend venv bin to PATH. Existing PATH wins for system tools the
+    # venv hasn't installed (e.g. uv itself, git) — venv bin only shadows
+    # entrypoints the venv actually contains.
+    existing_path = activated.get("PATH", "")
+    if existing_path:
+        activated["PATH"] = f"{venv_bin_str}{os.pathsep}{existing_path}"
+    else:
+        activated["PATH"] = venv_bin_str
+    activated["VIRTUAL_ENV"] = venv_dir_str
+    # PYTHONHOME defeats venv activation; drop it.
+    activated.pop("PYTHONHOME", None)
+    return activated
+
+
 # ADC-IMPLEMENTS: adc-harness-core-algo-03
 def truncate_bottom(output: str, limit: int = _TRUNCATION_LIMIT) -> tuple[str, bool]:
     """Reduce ``output`` to at most ``limit`` characters from the bottom.
@@ -156,7 +224,12 @@ def _run_under_pty(cmd: list[str], cwd: str, timeout_s: int) -> SandboxResult:
     # parent built, so doing the dict scan parent-side is cheaper than
     # repeating it across child processes and keeps the post-fork window
     # async-signal-safe.
-    child_env = _filter_env_for_child(dict(os.environ))
+    # Phase 8.5.4: after scrubbing secrets, auto-activate any workspace venv
+    # at ``<cwd>/.venv/`` so ``uv run pytest`` and tools the LLM ``uv
+    # add``'d resolve from the venv rather than from system PATH.
+    child_env = _activate_workspace_venv(
+        cwd, _filter_env_for_child(dict(os.environ))
+    )
 
     pid, master_fd = pty.fork()
     if pid == 0:
@@ -306,4 +379,5 @@ __all__ = [
     "SandboxedEnvironment",
     "truncate_bottom",
     "_filter_env_for_child",
+    "_activate_workspace_venv",
 ]

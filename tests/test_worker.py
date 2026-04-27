@@ -245,6 +245,89 @@ def test_worker_falls_back_when_legacy_client_lacks_max_tokens_kwarg(tmp_path) -
     assert len(legacy_calls) == 1
 
 
+# -----------------------------------------------------------------------------
+# Phase 8.5.4 — MAX_TURNS bump (12 → 20) + per-step max_turns override
+# adc-harness-runtime-agent-01 + adc-harness-core-datamodel-02
+# -----------------------------------------------------------------------------
+
+
+def test_default_max_turns_is_20() -> None:
+    """The class-level MAX_TURNS constant is 20 (Phase 8.5.4)."""
+    from src.adc_harness import worker as worker_mod
+
+    assert worker_mod.MAX_TURNS == 20
+
+
+def test_default_max_turns_used_when_no_step_override(tmp_path) -> None:
+    """A SequenceStep with ``max_turns=0`` (default) uses the worker's class-level default.
+
+    Constructs the evaluator with the production default (no ``max_turns=``
+    kwarg) and asserts the loop ran the class-level default count when
+    exhausted. Uses 21 distinct LLM responses + a varying-output command so
+    the breaker doesn't fire and we count the full 20 turns precisely.
+    """
+    from src.adc_harness import worker as worker_mod
+
+    expected_default = worker_mod.MAX_TURNS
+    # Pre-script enough responses to cover every turn.
+    responses = [LLMResponse(summary=f"turn-{i}") for i in range(expected_default + 1)]
+    client = _ScriptedClient(responses)
+    # No max_turns= kwarg → MorphismEvaluator uses worker_mod.MAX_TURNS.
+    cwd = _init_repo(tmp_path)
+    sandbox = SandboxedEnvironment()
+    workspace = WorkspaceManager(repo_root=cwd, sandbox=sandbox)
+    verifier = CumulativeVerifier(repo_root=cwd, sandbox=sandbox)
+    router = DynamicModelRouter(
+        {
+            "planning": client,
+            "complex_logic": client,
+            "routine_coding": client,
+        }
+    )
+    evaluator = MorphismEvaluator(
+        router=router,
+        sandbox=sandbox,
+        verifier=verifier,
+        workspace=workspace,
+    )
+    cmd = (
+        'sh -c \'python3 -c "import random; print(random.randrange(10**12))"; '
+        "exit 1'"
+    )
+    result = evaluator.evaluate_morphism(_step("01_default_turns", cmd), _contract())
+    assert isinstance(result, TypeMismatch)
+    assert result.turn_count == expected_default
+
+
+def test_max_turns_per_step_override(tmp_path) -> None:
+    """``SequenceStep.max_turns > 0`` wins over the worker's class-level default.
+
+    Constructs the evaluator with the standard worker default (20) but
+    declares ``max_turns=3`` on the step. Asserts the loop ran exactly 3
+    iterations (and the recorded ``turn_count`` reflects the override).
+    """
+    responses = [LLMResponse(summary=f"turn-{i}") for i in range(5)]
+    client = _ScriptedClient(responses)
+    # Use the production default ceiling — the override should still win.
+    evaluator = _make_evaluator(tmp_path, client, max_turns=20)
+    step = SequenceStep(
+        step_id="02_override",
+        description="step with tight per-step max_turns",
+        complexity="routine_coding",
+        low_level_tools=("run_bash",),
+        success_command=(
+            'sh -c \'python3 -c "import random; print(random.randrange(10**12))"; '
+            "exit 1'"
+        ),
+        max_turns=3,
+    )
+    result = evaluator.evaluate_morphism(step, _contract())
+    assert isinstance(result, TypeMismatch)
+    assert result.turn_count == 3
+    # And the client was called exactly 3 times — proves the loop bound.
+    assert len(client.calls) == 3
+
+
 # adc-harness-runtime-agent-01
 def test_evaluate_returns_proof_success_on_pass(tmp_path) -> None:
     """Fake client that does nothing; a passing success_command yields ProofSuccess."""
