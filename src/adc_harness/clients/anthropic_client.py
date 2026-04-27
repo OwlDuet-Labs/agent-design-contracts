@@ -8,7 +8,14 @@ runs against ``adc-task-001-rest-api`` with a real API key and a hard
 Discipline (cost):
 - Default model is ``claude-sonnet-4-6`` (cheaper than Opus, sufficient for
   ``routine_coding`` tier).
-- Conservative ``max_tokens`` (default 4096) bounds per-call output cost.
+- ``max_tokens`` (default 16000) is a CEILING, not a target — we only pay
+  for the tokens the model actually emits. The Phase 8.5.1 bump from 4096
+  → 16000 unblocks multi-file code-gen turns that previously truncated
+  mid-tool-call (saturated calls cost the full 4096 with zero usable
+  output). Sonnet 4.6 supports up to 64K with extended thinking; 16K is
+  the practical sweet spot for routine-coding turns.
+- Per-step override available via ``SequenceStep.max_tokens`` (Phase
+  8.5.1) for known-large turns; the worker forwards it to ``generate()``.
 - Prompt caching on the system block amortizes the system + tool prefix
   across turns.
 - Adaptive thinking is the only valid mode on 4.6/4.7; we leave it
@@ -51,10 +58,16 @@ from ..worker import LLMResponse, Message, ToolCall
 # ``AnthropicClientConfig.model`` if a contract demands Opus.
 DEFAULT_MODEL: str = "claude-sonnet-4-6"
 
-# Per-call output bound. Sonnet 4.6 supports up to 64K, but we cap small to
-# keep individual turns cheap. Bash-tool turns rarely need more than a few
-# hundred tokens of model output.
-DEFAULT_MAX_TOKENS: int = 4096
+# Per-call output bound. Sonnet 4.6 supports up to 64K with extended
+# thinking; 16000 is the practical ceiling for routine-coding turns
+# (multi-file code-gen + tool_use blocks). The Phase 8.5 sweep saw a
+# saturated 4096-token response truncate mid-tool-call on a single turn,
+# producing zero parseable tool calls and burning $0.33 on a useless call;
+# the 16K ceiling is the ceiling, not a target — pricing is per emitted
+# token, so the bump only costs more on calls that actually need the
+# headroom. Per-step override via ``SequenceStep.max_tokens`` lets known-
+# small steps cap lower if desired.
+DEFAULT_MAX_TOKENS: int = 16000
 
 
 # The two tools we expose to Claude. The harness worker dispatches
@@ -380,6 +393,7 @@ class AnthropicClient:
         self,
         context: list[Message],
         tools: list[dict[str, Any]],  # noqa: ARG002 — worker passes [] today
+        max_tokens: int | None = None,
     ) -> LLMResponse:
         """Single LLM turn. Returns ``LLMResponse`` with ``usage`` populated.
 
@@ -387,8 +401,22 @@ class AnthropicClient:
         ``_RUN_BASH_TOOL`` schema. If the worker is ever extended to pass
         tool schemas through, this method would prefer them over the
         built-in.
+
+        ``max_tokens`` (Phase 8.5.1) is an optional per-call override. When
+        ``None`` (or ``<=0``) the client's configured default
+        (``self.config.max_tokens``, 16K by default) is used. The worker
+        passes ``step.max_tokens or None`` so a SequenceStep can request a
+        wider ceiling for known-large turns without raising the global
+        default — the LLMClient Protocol stays minimal (a Protocol with
+        only the required positional args is still satisfied by clients
+        that don't accept this kwarg, which is why it's keyword-only).
         """
         system_prompt, api_messages = _format_messages(context)
+        effective_max_tokens = (
+            max_tokens
+            if (max_tokens is not None and max_tokens > 0)
+            else self.config.max_tokens
+        )
 
         # Build the system block. With caching enabled, render as a list of
         # blocks so we can attach ``cache_control`` to the last one — that
@@ -412,7 +440,7 @@ class AnthropicClient:
         try:
             response = self._client.messages.create(
                 model=self.config.model,
-                max_tokens=self.config.max_tokens,
+                max_tokens=effective_max_tokens,
                 system=system_param,
                 messages=api_messages,
                 tools=tool_schemas,

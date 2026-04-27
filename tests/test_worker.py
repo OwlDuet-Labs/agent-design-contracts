@@ -153,6 +153,98 @@ def test_format_global_rules_block_lists_rules() -> None:
 # -----------------------------------------------------------------------------
 
 
+# -----------------------------------------------------------------------------
+# Phase 8.5.1 — per-step max_tokens override plumbing
+# adc-harness-core-datamodel-02 + worker forwarding
+# -----------------------------------------------------------------------------
+
+
+def test_worker_forwards_step_max_tokens_to_client(tmp_path) -> None:
+    """``SequenceStep.max_tokens > 0`` is forwarded to ``client.generate(max_tokens=...)``.
+
+    Phase 8.5.1: the worker calls ``client.generate(context, tools=[], max_tokens=N)``
+    when the step declares an override. Clients that don't accept the kwarg
+    (legacy fakes) get a TypeError-fallback retry without it.
+    """
+
+    captured: list[int | None] = []
+
+    class _CapturingClient:
+        def generate(
+            self,
+            context: list[Message],
+            tools: list[dict[str, Any]],
+            max_tokens: int | None = None,
+        ) -> LLMResponse:
+            captured.append(max_tokens)
+            return LLMResponse(summary="done")
+
+    client = _CapturingClient()
+    evaluator = _make_evaluator(tmp_path, client)
+    step = SequenceStep(
+        step_id="01_overridden",
+        complexity="routine_coding",
+        low_level_tools=("run_bash",),
+        success_command="true",
+        max_tokens=24000,
+    )
+    result = evaluator.evaluate_morphism(step, _contract())
+    assert isinstance(result, ProofSuccess)
+    assert captured == [24000]
+
+
+def test_worker_passes_none_when_step_has_no_override(tmp_path) -> None:
+    """``SequenceStep.max_tokens == 0`` (default) → client receives ``None``."""
+
+    captured: list[int | None] = []
+
+    class _CapturingClient:
+        def generate(
+            self,
+            context: list[Message],
+            tools: list[dict[str, Any]],
+            max_tokens: int | None = None,
+        ) -> LLMResponse:
+            captured.append(max_tokens)
+            return LLMResponse(summary="done")
+
+    client = _CapturingClient()
+    evaluator = _make_evaluator(tmp_path, client)
+    step = _step("01_default", "true")  # no max_tokens set → 0
+    result = evaluator.evaluate_morphism(step, _contract())
+    assert isinstance(result, ProofSuccess)
+    assert captured == [None]
+
+
+def test_worker_falls_back_when_legacy_client_lacks_max_tokens_kwarg(tmp_path) -> None:
+    """Legacy clients without ``max_tokens`` kwarg keep working (TypeError fallback)."""
+
+    legacy_calls: list[tuple[list[Message], list[dict[str, Any]]]] = []
+
+    class _LegacyClient:
+        def generate(
+            self,
+            context: list[Message],
+            tools: list[dict[str, Any]],
+        ) -> LLMResponse:
+            legacy_calls.append((list(context), list(tools)))
+            return LLMResponse(summary="done")
+
+    client = _LegacyClient()
+    evaluator = _make_evaluator(tmp_path, client)
+    step = SequenceStep(
+        step_id="01_legacy",
+        complexity="routine_coding",
+        low_level_tools=("run_bash",),
+        success_command="true",
+        max_tokens=24000,  # override is set, but client cannot accept it
+    )
+    result = evaluator.evaluate_morphism(step, _contract())
+    assert isinstance(result, ProofSuccess)
+    # The TypeError-fallback path called generate exactly once.
+    assert len(legacy_calls) == 1
+
+
 # adc-harness-runtime-agent-01
 def test_evaluate_returns_proof_success_on_pass(tmp_path) -> None:
     """Fake client that does nothing; a passing success_command yields ProofSuccess."""
@@ -390,3 +482,65 @@ def test_match_is_exhaustive_in_worker() -> None:
         sum_type="ComputationResult",
     )
     assert violations == [], f"unexpected match violations: {violations}"
+
+
+# -----------------------------------------------------------------------------
+# Phase 8.5.2 — workspace-stagnation signal threading into thrashing detector
+# adc-harness-runtime-algo-01
+# -----------------------------------------------------------------------------
+
+
+def test_evaluator_passes_workspace_hashes_to_thrashing_detector(
+    tmp_path, monkeypatch
+) -> None:
+    """The evaluator captures workspace hashes per turn and passes them to detect_thrashing.
+
+    Phase 8.5.2: if the worker only passed errors, the breaker would
+    over-fire on productive iteration. We monkeypatch detect_thrashing
+    to capture its arguments and assert the hashes-tuple grows by 1
+    per failing turn — the wiring contract.
+    """
+    captured_calls: list[tuple] = []
+
+    import src.adc_harness.worker as worker_mod
+
+    real_detector = worker_mod.detect_thrashing
+
+    def _spy(errors, hashes=None):
+        captured_calls.append((tuple(errors), None if hashes is None else tuple(hashes)))
+        # Always return False so the loop runs to completion → easier to
+        # assert N captures rather than racing the breaker.
+        return False
+
+    monkeypatch.setattr(worker_mod, "detect_thrashing", _spy)
+    try:
+        # 4 distinct LLM responses; 4 turns of failure → 4 detector calls.
+        responses = [LLMResponse(summary=f"turn-{i}") for i in range(4)]
+        client = _ScriptedClient(responses)
+        evaluator = _make_evaluator(tmp_path, client, max_turns=4)
+        # Always-failing command with varying output (so detect_thrashing
+        # would have been called regardless of stagnation).
+        cmd = (
+            'sh -c \'python3 -c "import random; print(random.randrange(10**12))"; '
+            "exit 1'"
+        )
+        evaluator.evaluate_morphism(_step("ws_hash_wiring", cmd), _contract())
+    finally:
+        monkeypatch.setattr(worker_mod, "detect_thrashing", real_detector)
+
+    # 4 detector calls, one per failing turn.
+    assert len(captured_calls) == 4
+    # Each call's second arg must be a non-None tuple (Phase 8.5.2 contract).
+    for errors, hashes in captured_calls:
+        assert hashes is not None, "worker MUST pass workspace hashes (not None)"
+        assert isinstance(hashes, tuple)
+    # The hashes tuple grows monotonically: turn N call sees N hashes.
+    for i, (_errors, hashes) in enumerate(captured_calls, start=1):
+        assert len(hashes) == i, (
+            f"turn {i}: expected {i} hashes recorded so far, got {len(hashes)}"
+        )
+    # The hashes captured are non-empty strings (compute_workspace_hash worked).
+    last_hashes = captured_calls[-1][1]
+    assert all(h for h in last_hashes), (
+        f"all captured hashes must be non-empty; got {last_hashes!r}"
+    )

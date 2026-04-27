@@ -29,6 +29,67 @@ _TRUNCATION_LIMIT: int = 2000
 _KILL_GRACE_S: float = 2.0
 _READ_CHUNK: int = 4096
 
+# -----------------------------------------------------------------------------
+# Phase 8.5.1 Fix D — secret-scrubbing env filter for sandbox child processes.
+# -----------------------------------------------------------------------------
+# The sandbox runs LLM-issued bash commands. We MUST NOT propagate the
+# harness's own LLM API key into those commands' env (the LLM should never see
+# its own credentials in any tool output). PATH and uv-related env are
+# explicitly preserved so ``uv run pytest`` works inside the sandboxed shell.
+#
+# Policy: deny-list shaped names (anything matching *_KEY / *_TOKEN /
+# *_SECRET / *_PASSWORD / *_API_KEY suffixes), in addition to a small
+# explicit known-bad list. Everything else passes through.
+
+_SECRET_NAME_SUFFIXES: tuple[str, ...] = (
+    "_KEY",
+    "_TOKEN",
+    "_SECRET",
+    "_PASSWORD",
+    "_PASSWD",
+    "_API_KEY",
+    "_CREDENTIALS",
+    "_CREDENTIAL",
+    "_PRIVATE_KEY",
+)
+
+_SECRET_NAME_EXACT: frozenset[str] = frozenset(
+    {
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_ITERATE_BENCH_API_KEY",
+        "OPENAI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GEMINI_API_KEY",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "GITHUB_TOKEN",
+        "HF_TOKEN",
+        "HUGGINGFACE_TOKEN",
+    }
+)
+
+
+def _filter_env_for_child(parent_env: dict[str, str]) -> dict[str, str]:
+    """Return a copy of ``parent_env`` with secret-shaped names removed.
+
+    Phase 8.5.1 Fix D: previously the sandbox passed ``env=None`` to
+    ``execvp``, which inherited the FULL parent env including
+    ``ANTHROPIC_API_KEY``. The LLM-issued bash command (running under the
+    sandbox) could see and echo the harness's own credentials. We scrub
+    here. PATH, HOME, LANG, LC_*, UV_*, VIRTUAL_ENV all pass through —
+    that's what ``uv add`` / ``uv run pytest`` need.
+    """
+    filtered: dict[str, str] = {}
+    for name, value in parent_env.items():
+        upper = name.upper()
+        if upper in _SECRET_NAME_EXACT:
+            continue
+        if any(upper.endswith(suffix) for suffix in _SECRET_NAME_SUFFIXES):
+            continue
+        filtered[name] = value
+    return filtered
+
 
 # ADC-IMPLEMENTS: adc-harness-core-algo-03
 def truncate_bottom(output: str, limit: int = _TRUNCATION_LIMIT) -> tuple[str, bool]:
@@ -91,13 +152,21 @@ def _run_under_pty(cmd: list[str], cwd: str, timeout_s: int) -> SandboxResult:
     started = time.monotonic()
     deadline = started + timeout_s
 
+    # Pre-compute the scrubbed env BEFORE fork — fork inherits whatever the
+    # parent built, so doing the dict scan parent-side is cheaper than
+    # repeating it across child processes and keeps the post-fork window
+    # async-signal-safe.
+    child_env = _filter_env_for_child(dict(os.environ))
+
     pid, master_fd = pty.fork()
     if pid == 0:
         # Child path: change to cwd, replace process image. Any failure here
         # is signaled via exit code 127.
+        # Phase 8.5.1 Fix D: explicitly pass a scrubbed env so secrets do
+        # not leak into LLM-issued bash commands.
         try:
             os.chdir(cwd)
-            os.execvp(cmd[0], cmd)
+            os.execvpe(cmd[0], cmd, child_env)
         except FileNotFoundError:
             os._exit(127)
         except Exception:
@@ -232,4 +301,9 @@ def _decode_status(status: int) -> int:
     return -1
 
 
-__all__ = ["SandboxResult", "SandboxedEnvironment", "truncate_bottom"]
+__all__ = [
+    "SandboxResult",
+    "SandboxedEnvironment",
+    "truncate_bottom",
+    "_filter_env_for_child",
+]

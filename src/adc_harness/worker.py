@@ -34,7 +34,7 @@ from .domain import (
     TypeMismatch,
 )
 from .sandbox import SandboxedEnvironment
-from .state import WorkspaceManager
+from .state import WorkspaceManager, compute_workspace_hash
 from .tracing import (
     BlockEnded,
     BlockStarted,
@@ -45,6 +45,7 @@ from .tracing import (
     ToolReturned,
     TurnEnded,
     TurnStarted,
+    WorkspaceUnchanged,
 )
 from .verifier import CumulativeVerifier, VerifierOutcome
 
@@ -374,6 +375,12 @@ class MorphismEvaluator:
         client = self.router.route(block.complexity)
         context = _build_initial_context(block, contract)
         recent_errors: list[str] = []
+        # Phase 8.5.2: track workspace content hash per turn so the thrashing
+        # detector can fire on the AND of (similar errors) ∧ (no net file
+        # change). See ``[Algorithm: detect_thrashing]`` for the rationale.
+        # An empty hash signals "unable to compute" and is treated as
+        # "unknown" — it does not contribute to the stagnation signal.
+        recent_workspace_hashes: list[str] = []
 
         for turn in range(self.max_turns):
             turn_started_at = time.time()
@@ -387,10 +394,24 @@ class MorphismEvaluator:
             )
             # Bottom-Anchoring every turn — never cached, never skipped.
             context = bottom_anchor_global_rules(context, contract.global_rules)
-            response = client.generate(
-                context,
-                tools=[],  # tool schemas are passed by the caller via low_level_tools
-            )
+            # Phase 8.5.1: forward optional per-step max_tokens override.
+            # Use TypeError fallback so test fakes / older LLMClient
+            # implementations whose generate() does not accept max_tokens
+            # still work — they simply ignore the override and use their
+            # own default ceiling.
+            step_max_tokens = block.max_tokens if block.max_tokens > 0 else None
+            try:
+                response = client.generate(
+                    context,
+                    tools=[],  # tool schemas are passed by the caller via low_level_tools
+                    max_tokens=step_max_tokens,
+                )
+            except TypeError:
+                # Backwards-compat: client.generate doesn't accept max_tokens kwarg.
+                response = client.generate(
+                    context,
+                    tools=[],
+                )
 
             # Token accounting: emit LLMUsage if the response carries it.
             if response.usage is not None:
@@ -491,7 +512,36 @@ class MorphismEvaluator:
                 )
 
             recent_errors.append(outcome.trace)
-            if detect_thrashing(tuple(recent_errors)):
+            # Phase 8.5.2: record the workspace content hash AFTER this turn's
+            # tool dispatches and verification. This is the post-state of the
+            # tree the worker leaves behind for the next turn — exactly the
+            # signal the two-signal AND in detect_thrashing wants.
+            ws_hash = compute_workspace_hash(
+                self.workspace.repo_root, self.sandbox
+            )
+            recent_workspace_hashes.append(ws_hash)
+            # Emit WorkspaceUnchanged when consecutive turns produce
+            # identical hashes — observability-only signal independent of
+            # whether the breaker ultimately fires. The check requires
+            # at least 2 recorded hashes (this turn + prior); if the prior
+            # is empty (compute failure) we skip emission rather than emit
+            # a misleading "unchanged" event.
+            if (
+                len(recent_workspace_hashes) >= 2
+                and ws_hash
+                and recent_workspace_hashes[-2] == ws_hash
+            ):
+                self.tracer.emit(
+                    WorkspaceUnchanged(
+                        block_id=block.step_id,
+                        turn_index=turn,
+                        workspace_hash=ws_hash,
+                        wallclock_iso=_iso_now(),
+                    )
+                )
+            if detect_thrashing(
+                tuple(recent_errors), tuple(recent_workspace_hashes)
+            ):
                 self.tracer.emit(
                     ThrashingDetected(
                         block_id=block.step_id,

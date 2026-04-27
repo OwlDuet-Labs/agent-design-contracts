@@ -444,6 +444,77 @@ def test_generate_populates_tool_use_id_on_tool_calls() -> None:
     assert tool_use_blocks[0]["id"] == "toolu_propagate_001"
 
 
+def test_default_max_tokens_is_16000() -> None:
+    """Phase 8.5.1: default ceiling bumped 4096 → 16000.
+
+    The Phase 8.5 sweep saw a saturated 4096-token response truncate
+    mid-tool-call on a single turn (output_tokens hit exactly 4096),
+    producing zero parseable tool calls. 16K is the practical sweet spot
+    for routine-coding turns; pricing is per emitted token so the bump
+    only costs more on calls that actually need the headroom.
+    """
+    from src.adc_harness.clients.anthropic_client import (
+        DEFAULT_MAX_TOKENS,
+        AnthropicClientConfig,
+    )
+
+    assert DEFAULT_MAX_TOKENS == 16000
+    assert AnthropicClientConfig().max_tokens == 16000
+
+
+def test_generate_uses_config_max_tokens_by_default() -> None:
+    fake = _FakeAnthropic()
+    fake.messages.queue(_FakeResponse(content=[_FakeTextBlock(text="ok")], usage=_FakeUsage()))
+    client = AnthropicClient(client=fake)  # uses default config (16000)
+    client.generate(
+        context=[Message(role="system", content="x", tag="initial_context")],
+        tools=[],
+    )
+    assert fake.messages.calls[0]["max_tokens"] == 16000
+
+
+def test_generate_max_tokens_per_call_override() -> None:
+    """Per-step override (Phase 8.5.1) wins over the configured default.
+
+    Worker passes ``step.max_tokens or None``; positive values override.
+    """
+    fake = _FakeAnthropic()
+    fake.messages.queue(_FakeResponse(content=[_FakeTextBlock(text="ok")], usage=_FakeUsage()))
+    client = AnthropicClient(
+        client=fake,
+        config=AnthropicClientConfig(max_tokens=8000),
+    )
+    client.generate(
+        context=[Message(role="system", content="x", tag="initial_context")],
+        tools=[],
+        max_tokens=32000,  # per-call override
+    )
+    assert fake.messages.calls[0]["max_tokens"] == 32000
+
+
+def test_generate_max_tokens_override_none_falls_back_to_config() -> None:
+    """``max_tokens=None`` (or <=0) defers to ``self.config.max_tokens``."""
+    fake = _FakeAnthropic()
+    fake.messages.queue(_FakeResponse(content=[_FakeTextBlock(text="ok")], usage=_FakeUsage()))
+    fake.messages.queue(_FakeResponse(content=[_FakeTextBlock(text="ok")], usage=_FakeUsage()))
+    client = AnthropicClient(
+        client=fake,
+        config=AnthropicClientConfig(max_tokens=12345),
+    )
+    client.generate(
+        context=[Message(role="system", content="x", tag="initial_context")],
+        tools=[],
+        max_tokens=None,  # explicit fallback
+    )
+    client.generate(
+        context=[Message(role="system", content="x", tag="initial_context")],
+        tools=[],
+        max_tokens=0,  # zero = "no override"
+    )
+    assert fake.messages.calls[0]["max_tokens"] == 12345
+    assert fake.messages.calls[1]["max_tokens"] == 12345
+
+
 def test_generate_caching_disabled_renders_system_as_string() -> None:
     fake = _FakeAnthropic()
     fake.messages.queue(_FakeResponse(content=[_FakeTextBlock(text="ok")], usage=_FakeUsage()))

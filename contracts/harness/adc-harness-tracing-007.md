@@ -122,6 +122,7 @@ TraceEvent = Union[
     ToolReturned,
     ThrashingDetected,
     RollbackPerformed,
+    WorkspaceUnchanged,
     LLMUsage,
 ]
 ```
@@ -178,11 +179,18 @@ TraceEvent = Union[
 - `from_sha: str` — Pre-rollback HEAD SHA (the dirty/failed state); defaults to `""`
 - `to_sha: str` — Target SHA (the snapshot taken at iteration start); defaults to `""`
 
+**Variant: `WorkspaceUnchanged`** *(Phase 8.5.2 addition)*
+- `block_id: str` — Step ID where consecutive turns produced an unchanged workspace; defaults to `""`
+- `turn_index: int` — Turn index at which the unchanged hash was observed (i.e., the second turn in the unchanged pair); defaults to `0`
+- `workspace_hash: str` — The shared content hash across the consecutive turns (typically a `git stash create -u` output SHA, or HEAD SHA when the tree is clean); defaults to `""`
+
+Emitted by `MorphismEvaluator` whenever two adjacent turns produce identical hashes from `[Tool: WorkspaceManager] <adc-harness-core-tool-03>`'s `compute_workspace_hash`. Companion to `[Algorithm: detect_thrashing] <adc-harness-runtime-algo-01>`'s two-signal AND: this event surfaces the workspace-stagnation half independently of whether the breaker fires (the breaker also requires error-trace similarity). When error traces vary but the workspace is stagnant, the breaker correctly holds back and this event records the half-signal for analysis.
+
 **Variant: `LLMUsage`** — see `[DataModel: LLMUsage] <adc-harness-tracing-dm-02>` for the full field list. This is the benchmark-critical event.
 
-**Functional Design Note:** All 9 variants are `@dataclass(frozen=True, slots=True)`. Defaults eliminate Optional. `TraceEvent` is a `Union` alias, not a base class — Python 3.10+ structural pattern matching dispatches on type identity. JSONL serialization uses `dataclasses.asdict` keyed on `event_type`.
+**Functional Design Note:** All 10 variants are `@dataclass(frozen=True, slots=True)`. Defaults eliminate Optional. `TraceEvent` is a `Union` alias, not a base class — Python 3.10+ structural pattern matching dispatches on type identity. JSONL serialization uses `dataclasses.asdict` keyed on `event_type`.
 
-**Match-exhaustiveness.** Consumers (notably `summarize` in `tracing/summary.py`) MUST dispatch via `match/case` and MUST cover all 9 variants. A `case _:` fallthrough that does not raise is forbidden, mirroring `[Constraint: Coproducts Only] <adc-harness-core-constraint-03>`. Static enforcement comes from `[Tool: MatchExhaustivenessChecker] <adc-harness-runtime-tool-03>`; the default `variant_registry` is extended with `{"TraceEvent": ("BlockStarted", "BlockEnded", "TurnStarted", "TurnEnded", "ToolCalled", "ToolReturned", "ThrashingDetected", "RollbackPerformed", "LLMUsage")}`.
+**Match-exhaustiveness.** Consumers (notably `summarize` in `tracing/summary.py`) MUST dispatch via `match/case` and MUST cover all 10 variants. A `case _:` fallthrough that does not raise is forbidden, mirroring `[Constraint: Coproducts Only] <adc-harness-core-constraint-03>`. Static enforcement comes from `[Tool: MatchExhaustivenessChecker] <adc-harness-runtime-tool-03>`; the default `variant_registry` is extended with `{"TraceEvent": ("BlockStarted", "BlockEnded", "TurnStarted", "TurnEnded", "ToolCalled", "ToolReturned", "ThrashingDetected", "RollbackPerformed", "WorkspaceUnchanged", "LLMUsage")}`.
 
 **Parity:**
 - **Implementation Scope:** `src/adc_harness/tracing/events.py`
@@ -561,6 +569,17 @@ def compute_cost_usd(model_id, input_tokens, output_tokens, cache_read, cache_wr
 response = client.generate(context, tools=...)
 if response.usage is not None:
     self.tracer.emit(response.usage)
+```
+
+**Per-step `max_tokens` override (Phase 8.5.1):**
+The worker forwards `block.max_tokens or None` to `client.generate(..., max_tokens=...)`. The default (16000 for `AnthropicClient`) is a CEILING, not a target — pricing is per emitted token. The override is a per-step lever for known-large turns (multi-file code-gen) that would otherwise truncate mid-tool-call. Clients that don't accept the kwarg degrade via a `TypeError` fallback in the worker (legacy/scripted test fakes keep working unchanged).
+
+```python
+step_max_tokens = block.max_tokens if block.max_tokens > 0 else None
+try:
+    response = client.generate(context, tools=[], max_tokens=step_max_tokens)
+except TypeError:
+    response = client.generate(context, tools=[])  # legacy client w/o kwarg
 ```
 
 The LLM client adapter is responsible for populating `response.usage`. For Anthropic SDK, the adapter calls `LLMUsage.from_anthropic_response(response, model_id, rate_table)`. For test fakes (`_ScriptedClient`), `usage` is set explicitly when relevant.

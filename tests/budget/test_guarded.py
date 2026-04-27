@@ -231,3 +231,54 @@ def test_guarded_invoke_returns_report_object_with_cap_attached(
     # The report carries the cap that was supplied.
     assert report.cap.max_cost_usd == 2.5
     assert report.cap.max_wall_seconds == 15
+
+
+def test_guarded_invoke_propagates_parent_path_to_subprocess(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Phase 8.5.1 Fix D: PATH must reach the harness subprocess.
+
+    The prior sweep failed task 1 because the harness subprocess inherited a
+    PATH without ``uv``/``pip``. ``guarded_invoke`` builds env via
+    ``dict(os.environ)`` then ADDS ``ADC_HARNESS_*`` vars; this test pins
+    that contract by spawning a stub that echoes its PATH and asserting our
+    sentinel marker survives the round-trip.
+    """
+    sentinel = "/sentinel/8-5-1/path/marker"
+    monkeypatch.setenv("PATH", f"{sentinel}:/usr/bin:/bin")
+
+    contract_path = tmp_path / "contract.yaml"
+    contract_path.write_text("intent: stub\nglobal_rules: []\nsequence: []\n")
+    trace_dir = tmp_path / "trace"
+    seen_path_file = tmp_path / "seen_path.txt"
+
+    # Stub: write our PATH to a file the test can read, then emit the
+    # canonical envelope so guarded_invoke is happy.
+    script = (
+        "import json, os, pathlib, sys\n"
+        f"pathlib.Path(r'{seen_path_file}').write_text(os.environ.get('PATH', ''))\n"
+        f"trace_dir = pathlib.Path(r'{trace_dir}')\n"
+        "trace_dir.mkdir(parents=True, exist_ok=True)\n"
+        "run_id = os.environ['ADC_HARNESS_RUN_ID']\n"
+        "trace_path = trace_dir / f'run-{run_id}.jsonl'\n"
+        "trace_path.write_text(json.dumps({'event_type': 'llm_usage', 'cost_usd': 0.0}) + '\\n')\n"
+        "envelope = {'status': 'complete', 'final_sha': 'abc',\n"
+        "    'results': [{'variant': 'ProofSuccess', 'git_sha': 'abc', 'step_id': '01', 'summary': 'ok'}]}\n"
+        "sys.stdout.write(json.dumps(envelope) + '\\n')\n"
+        "sys.exit(0)\n"
+    )
+    _patch_popen_to_run_script(monkeypatch, script)
+
+    cap = BudgetCap(
+        max_cost_usd=1.0, max_wall_seconds=10, poll_interval_s=0.1,
+        startup_grace_s=2.0,
+    )
+    guarded_invoke(
+        contract_path=contract_path, cap=cap, trace_dir=trace_dir, run_id="path-test"
+    )
+
+    seen = seen_path_file.read_text()
+    assert sentinel in seen, (
+        f"parent PATH sentinel {sentinel!r} did not reach harness subprocess; "
+        f"saw PATH={seen!r}"
+    )

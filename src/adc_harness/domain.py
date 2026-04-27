@@ -35,6 +35,14 @@ class SequenceStep:
     ``success_command`` (e.g., ``pytest tests/ -q``) trivially passed on
     artifacts created by earlier steps without the current step doing any
     work.
+
+    ``max_tokens`` (Phase 8.5.1) is an optional per-step override of the LLM
+    client's default ``max_tokens`` ceiling. ``0`` (the default) means "use
+    the client default". A positive value is forwarded to the client's
+    ``generate(..., max_tokens=...)`` call for THIS step only, then reverts.
+    Use this for steps known to need long single-turn outputs (multi-file
+    code generation) without raising the global ceiling and paying for
+    saturated calls on every step.
     """
 
     step_id: str = ""
@@ -43,6 +51,7 @@ class SequenceStep:
     low_level_tools: tuple[str, ...] = ()
     success_command: str = ""
     expected_outputs: tuple[pathlib.Path, ...] = ()
+    max_tokens: int = 0
 
 
 # ADC-IMPLEMENTS: adc-harness-core-datamodel-01
@@ -88,6 +97,15 @@ class ADCContract:
                 continue
             tools_raw = item.get("low_level_tools", []) or []
             outputs_raw = item.get("expected_outputs", []) or []
+            # Phase 8.5.1: optional per-step max_tokens override. ``0`` (and
+            # the absent-key path) means "use the client default".
+            max_tokens_raw = item.get("max_tokens", 0) or 0
+            try:
+                max_tokens = int(max_tokens_raw)
+            except (TypeError, ValueError):
+                max_tokens = 0
+            if max_tokens < 0:
+                max_tokens = 0
             steps.append(
                 SequenceStep(
                     step_id=str(item.get("step_id", "") or ""),
@@ -96,6 +114,7 @@ class ADCContract:
                     low_level_tools=tuple(str(t) for t in tools_raw),
                     success_command=str(item.get("success_command", "") or ""),
                     expected_outputs=tuple(pathlib.Path(str(p)) for p in outputs_raw),
+                    max_tokens=max_tokens,
                 )
             )
         return cls(intent=intent, global_rules=global_rules, sequence=tuple(steps))

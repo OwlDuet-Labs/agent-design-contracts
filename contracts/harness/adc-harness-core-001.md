@@ -100,8 +100,9 @@ A single ordered step in an `ADCContract.sequence`.
 - `low_level_tools: tuple[str, ...]` — Tool names available to the worker for this step (e.g., `("read_file", "edit_hunk", "run_bash")`)
 - `success_command: str` — Shell command whose exit-0 status proves the step's local invariant
 - `expected_outputs: tuple[pathlib.Path, ...]` — File paths (relative to repo root) that this step MUST create or modify. Defaults to `()` (no presence check; backwards compatible). When non-empty, `CumulativeVerifier.verify` runs a per-step file-presence check BEFORE the `success_command` — each path must exist AND have an `mtime` strictly greater than the recorded `step_started_at` monotonic timestamp. This closes the Phase 8.3 loophole where steps with broad `success_command` (e.g., `pytest tests/ -q`) could trivially pass on artifacts created by earlier steps without doing any work themselves.
+- `max_tokens: int` — Optional per-step override of the LLM client's `max_tokens` ceiling (Phase 8.5.1). Defaults to `0` (= "use the client default", currently 16000 for `AnthropicClient`). When `> 0`, the worker forwards it to `client.generate(context, tools, max_tokens=N)` for THIS step only. Use for steps known to need a wide single-turn output ceiling (multi-file code generation) without raising the global default. Pricing is per emitted token, so the override only costs more on calls that actually need the headroom. `from_yaml` defensively normalizes negative or non-int values back to `0`.
 
-**Functional Design Note:** `expected_outputs=()` is the identity value (no presence check), preserving backwards compatibility with all pre-Phase-8.4 contracts. Tuple-of-`Path` keeps the field immutable and frozen.
+**Functional Design Note:** `expected_outputs=()` and `max_tokens=0` are identity values (no presence check / use client default), preserving backwards compatibility with all pre-Phase-8.4 contracts. Tuple-of-`Path` keeps the field immutable and frozen.
 
 **Parity:**
 - **Implementation Scope:** `src/adc_harness/domain.py::SequenceStep`
@@ -109,6 +110,12 @@ A single ordered step in an `ADCContract.sequence`.
   - `tests/test_domain.py::test_sequence_step_construction`
   - `tests/test_domain.py::test_sequence_step_expected_outputs_default_empty`
   - `tests/test_domain.py::test_sequence_step_round_trips_expected_outputs`
+  - `tests/test_domain.py::test_sequence_step_max_tokens_default_zero`
+  - `tests/test_domain.py::test_sequence_step_round_trips_max_tokens`
+  - `tests/test_domain.py::test_sequence_step_max_tokens_negative_clamped_to_zero`
+  - `tests/test_worker.py::test_worker_forwards_step_max_tokens_to_client`
+  - `tests/test_worker.py::test_worker_passes_none_when_step_has_no_override`
+  - `tests/test_worker.py::test_worker_falls_back_when_legacy_client_lacks_max_tokens_kwarg`
 
 ### [DataModel: ProofSuccess] <adc-harness-core-datamodel-03>
 Coproduct variant emitted when an evaluation produces a candidate implementation that satisfies the step's `success_command` and the cumulative intersection ledger.

@@ -133,3 +133,157 @@ def test_unknown_executable_returns_127(tmp_path) -> None:
     result = sandbox.run(["definitely-not-a-real-command-xyzzy"], cwd=str(tmp_path))
     # The child path of pty.fork() raises FileNotFoundError and we exit 127.
     assert result.exit_code == 127
+
+
+# -----------------------------------------------------------------------------
+# Phase 8.5.1 Fix D — env propagation + secret scrubbing
+# adc-harness-core-tool-02 / adc-harness-core-constraint-05
+# -----------------------------------------------------------------------------
+
+
+def test_path_inherited_to_child(tmp_path) -> None:
+    """The sandbox child inherits PATH so ``which uv`` resolves.
+
+    Phase 8.5.1 Fix D: the prior sandbox passed ``env=None`` to ``execvp``
+    which inherited the full env. We now explicitly scrub-and-pass via
+    ``execvpe``; PATH must still flow through or LLM-issued ``uv add ...``
+    commands fail with "command not found".
+    """
+    import shutil as _shutil
+
+    # Skip if uv isn't available in the test env (the bench's uv is at
+    # /opt/homebrew/bin/uv on macOS; CI may not have it).
+    if not _shutil.which("uv"):
+        pytest.skip("uv not on PATH; cannot prove inheritance without it")
+
+    sandbox = SandboxedEnvironment()
+    result = sandbox.run(
+        ["bash", "-c", "command -v uv && echo FOUND_UV"],
+        cwd=str(tmp_path),
+    )
+    assert result.exit_code == 0, f"expected uv to resolve in child; got: {result.output!r}"
+    assert "FOUND_UV" in result.output
+
+
+def test_secrets_not_leaked_to_child(tmp_path, monkeypatch) -> None:
+    """Secret-shaped env names MUST be filtered from the sandboxed child.
+
+    Sets a fake ``ANTHROPIC_API_KEY`` in the parent and asserts the child
+    cannot see it. Same for ``FAKE_API_KEY`` (suffix-matched).
+    """
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-secret-001")
+    monkeypatch.setenv("FAKE_API_KEY", "fake-secret-002")
+    monkeypatch.setenv("MY_TOKEN", "tok-secret-003")
+    monkeypatch.setenv("DB_PASSWORD", "pw-secret-004")
+    # And a non-secret env var that MUST pass through.
+    monkeypatch.setenv("LANG", "en_US.UTF-8")
+    monkeypatch.setenv("UV_LINK_MODE", "copy")
+
+    sandbox = SandboxedEnvironment()
+    # ``env`` lists everything; we grep for our markers.
+    result = sandbox.run(
+        [
+            "bash",
+            "-c",
+            "env | grep -E '^(ANTHROPIC_API_KEY|FAKE_API_KEY|MY_TOKEN|DB_PASSWORD|LANG|UV_LINK_MODE)='",
+        ],
+        cwd=str(tmp_path),
+    )
+    output = result.output
+    assert "ANTHROPIC_API_KEY=" not in output, "ANTHROPIC_API_KEY leaked to sandboxed child"
+    assert "FAKE_API_KEY=" not in output, "FAKE_API_KEY (suffix-matched) leaked"
+    assert "MY_TOKEN=" not in output, "MY_TOKEN (suffix-matched) leaked"
+    assert "DB_PASSWORD=" not in output, "DB_PASSWORD (suffix-matched) leaked"
+    # Non-secret env passes through.
+    assert "LANG=en_US.UTF-8" in output, "LANG dropped (should pass through)"
+    assert "UV_LINK_MODE=copy" in output, "UV_LINK_MODE dropped (uv-related, should pass through)"
+
+
+def test_filter_env_for_child_unit() -> None:
+    """Direct unit test on the env-filter (no subprocess overhead)."""
+    from src.adc_harness.sandbox import _filter_env_for_child
+
+    parent = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": "/home/test",
+        "ANTHROPIC_API_KEY": "sk-secret",
+        "ANTHROPIC_ITERATE_BENCH_API_KEY": "sk-also-secret",
+        "OPENAI_API_KEY": "sk-openai",
+        "GITHUB_TOKEN": "ghp_secret",
+        "MY_PASSWORD": "shhh",
+        "SOME_SECRET": "hidden",
+        "USER_CREDENTIALS": "creds",
+        "UV_LINK_MODE": "copy",
+        "LANG": "C.UTF-8",
+    }
+    out = _filter_env_for_child(parent)
+    assert "PATH" in out and out["PATH"] == "/usr/bin:/bin"
+    assert "HOME" in out
+    assert "UV_LINK_MODE" in out
+    assert "LANG" in out
+    assert "ANTHROPIC_API_KEY" not in out
+    assert "ANTHROPIC_ITERATE_BENCH_API_KEY" not in out
+    assert "OPENAI_API_KEY" not in out
+    assert "GITHUB_TOKEN" not in out
+    assert "MY_PASSWORD" not in out
+    assert "SOME_SECRET" not in out
+    assert "USER_CREDENTIALS" not in out
+
+
+def test_pytest_scoped_to_workspace_when_pyproject_present(tmp_path) -> None:
+    """Phase 8.5.1 Fix C: pyproject's testpaths confines pytest to workspace.
+
+    Build a workspace with its own ``tests/`` AND a sibling ``tests/``
+    in the parent dir. With our pyproject.toml in place, pytest must
+    only collect from the workspace's ``tests/``. Without it, pytest's
+    rootdir auto-detection would walk up and collect both.
+
+    Skipped if pytest isn't installed in the env (always present in dev,
+    but defensive for CI).
+    """
+    import shutil as _shutil
+
+    if not _shutil.which("pytest"):
+        pytest.skip("pytest not on PATH for sandbox subprocess")
+
+    # Parent-level tests dir (must NOT be collected).
+    parent_tests = tmp_path / "tests"
+    parent_tests.mkdir()
+    (parent_tests / "__init__.py").write_text("")
+    (parent_tests / "test_parent_should_not_collect.py").write_text(
+        "def test_should_not_be_collected(): assert False, 'parent test was collected'\n"
+    )
+
+    # Workspace under parent.
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "pyproject.toml").write_text(
+        '[project]\n'
+        'name = "scope-test"\n'
+        'version = "0.0.0"\n'
+        'requires-python = ">=3.10"\n'
+        'dependencies = []\n'
+        '\n'
+        '[tool.pytest.ini_options]\n'
+        'testpaths = ["tests"]\n'
+        'rootdir = "."\n'
+    )
+    ws_tests = workspace / "tests"
+    ws_tests.mkdir()
+    (ws_tests / "__init__.py").write_text("")
+    (ws_tests / "test_ws_only.py").write_text(
+        "def test_passes(): assert True\n"
+    )
+
+    sandbox = SandboxedEnvironment(default_timeout_s=60)
+    result = sandbox.run(
+        ["pytest", "--collect-only", "-q"],
+        cwd=str(workspace),
+    )
+    # The parent's failing test must NOT appear in the collection.
+    assert "test_parent_should_not_collect" not in result.output, (
+        f"pytest leaked into parent tests/; output:\n{result.output}"
+    )
+    assert "test_ws_only" in result.output or "test_passes" in result.output, (
+        f"pytest didn't find the workspace's own tests; output:\n{result.output}"
+    )
