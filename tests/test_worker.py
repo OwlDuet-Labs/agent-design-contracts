@@ -926,3 +926,174 @@ def test_worker_emits_minhash_jaccard_on_workspace_unchanged_event(
         assert j >= 0.9, (
             f"read-only turns expected Jaccard >= 0.9; got {j}"
         )
+
+
+# -----------------------------------------------------------------------------
+# Phase 8.5.8c — pre-turn verifier short-circuit for satisfied gates
+# -----------------------------------------------------------------------------
+
+
+def test_evaluator_resolves_proof_success_immediately_on_pre_turn_verifier_pass(
+    tmp_path,
+) -> None:
+    """A step whose expected_outputs already exist AND whose success_command
+    passes pre-turn resolves to ProofSuccess WITHOUT spending any LLM turn.
+
+    This is the refinement-baseline-preservation-gate case: the parent
+    workspace pre-populated all required files and the parent's tests
+    already pass; the gate's only job is to confirm both, which the
+    pre-turn verifier short-circuit does in zero LLM turns.
+    """
+    # Pre-populate the file the step expects.
+    (tmp_path / "app.py").write_text("def add(a, b):\n    return a + b\n")
+    # Capture client calls — must be ZERO if short-circuit fires.
+    client = _ScriptedClient([LLMResponse(summary="should_not_be_used")])
+    evaluator = _make_evaluator(tmp_path, client)
+    step = SequenceStep(
+        step_id="00_baseline_preservation_gate",
+        complexity="routine_coding",
+        low_level_tools=("run_bash",),
+        success_command="true",  # success_command trivially passes
+        expected_outputs=("app.py",),
+    )
+    result = evaluator.evaluate_morphism(step, _contract())
+
+    assert isinstance(result, ProofSuccess)
+    assert result.step_id == "00_baseline_preservation_gate"
+    assert result.summary == "pre_turn_verifier_passed"
+    # Crucial assertion: ZERO LLM dispatches. The whole point of the
+    # short-circuit is to spend no LLM dollars on a satisfied gate.
+    assert len(client.calls) == 0, (
+        f"expected 0 LLM calls (pre-turn short-circuit), got {len(client.calls)}"
+    )
+
+
+def test_evaluator_does_not_short_circuit_when_expected_output_missing(
+    tmp_path,
+) -> None:
+    """If any declared expected_output is missing, the short-circuit MUST NOT fire.
+
+    The short-circuit is conservative — it requires every declared output
+    to exist BEFORE the first turn. A missing output means real work is
+    needed and the worker enters its normal turn-driven dispatch loop.
+    The post-turn verification will then keep failing (file still missing)
+    until the loop terminates via thrashing or max_turns; this test only
+    asserts the LLM was actually dispatched (proving no short-circuit).
+    """
+    # Do NOT create app.py — leave it missing.
+    responses = [LLMResponse(summary=f"turn-{i}") for i in range(5)]
+    client = _ScriptedClient(responses)
+    evaluator = _make_evaluator(tmp_path, client, max_turns=5)
+    step = SequenceStep(
+        step_id="01_implement",
+        complexity="routine_coding",
+        low_level_tools=("run_bash",),
+        success_command="true",
+        expected_outputs=("app.py",),  # NOT pre-populated
+    )
+    result = evaluator.evaluate_morphism(step, _contract())
+
+    # The crucial assertion: the LLM was actually dispatched at least once,
+    # proving the short-circuit did NOT fire. (What the loop ultimately
+    # returns — ProofSuccess if the LLM creates the file, Escalation if it
+    # thrashes, TypeMismatch if turns exhaust — is independent of this
+    # eligibility test.)
+    assert len(client.calls) >= 1, (
+        "expected ≥1 LLM call when expected_output is missing pre-turn"
+    )
+    # And we are NOT in the pre-turn fast-path summary state.
+    if isinstance(result, ProofSuccess):
+        assert result.summary != "pre_turn_verifier_passed"
+
+
+def test_evaluator_does_not_short_circuit_when_step_has_no_expected_outputs(
+    tmp_path,
+) -> None:
+    """A step with no expected_outputs is NOT eligible for the short-circuit.
+
+    The short-circuit is opt-in via expected_outputs — the existing
+    Phase 8.4 file-presence check is the per-step "I produced these files"
+    contract, and only steps that opt into it are candidates for pre-turn
+    satisfaction. Greenfield steps that test dispatch behavior with
+    ``success_command="true"`` continue to dispatch the LLM normally.
+    """
+    client = _ScriptedClient([LLMResponse(summary="must_dispatch")])
+    evaluator = _make_evaluator(tmp_path, client)
+    step = _step("01_no_outputs", "true")  # no expected_outputs by default
+    result = evaluator.evaluate_morphism(step, _contract())
+
+    # The LLM was dispatched at least once.
+    assert len(client.calls) >= 1
+    assert isinstance(result, ProofSuccess)
+    assert result.summary == "must_dispatch"
+
+
+def test_eligible_for_pre_turn_shortcut_predicate(tmp_path) -> None:
+    """Direct unit test for the eligibility predicate.
+
+    Pure function over (block, repo_root) — no verifier call. Tests:
+      - empty expected_outputs → False
+      - all outputs exist → True
+      - any output missing → False
+      - directory output exists → True (existing dirs count, not just files)
+    """
+    from src.adc_harness.worker import _eligible_for_pre_turn_shortcut
+
+    repo_root = str(tmp_path)
+    (tmp_path / "app.py").write_text("x")
+    (tmp_path / "tests").mkdir()
+
+    # 1. Empty outputs → False.
+    step_empty = _step("a", "true")
+    assert step_empty.expected_outputs == ()
+    assert _eligible_for_pre_turn_shortcut(step_empty, repo_root) is False
+
+    # 2. All outputs exist → True.
+    step_all_present = SequenceStep(
+        step_id="b",
+        complexity="routine_coding",
+        low_level_tools=("run_bash",),
+        success_command="true",
+        expected_outputs=("app.py", "tests"),
+    )
+    assert _eligible_for_pre_turn_shortcut(step_all_present, repo_root) is True
+
+    # 3. Any output missing → False.
+    step_one_missing = SequenceStep(
+        step_id="c",
+        complexity="routine_coding",
+        low_level_tools=("run_bash",),
+        success_command="true",
+        expected_outputs=("app.py", "missing.py"),
+    )
+    assert _eligible_for_pre_turn_shortcut(step_one_missing, repo_root) is False
+
+
+def test_evaluator_short_circuit_extends_verifier_ledger(tmp_path) -> None:
+    """A short-circuited step still extends the verifier ledger.
+
+    The verifier ledger is the cumulative-intersection ground truth — every
+    successfully-completed step's success_command joins the ledger so
+    later steps re-verify it. A pre-turn short-circuit that bypasses the
+    ledger update would silently drop a step from cross-step intersection
+    checking, breaking the contract's regression-catch invariant.
+    """
+    (tmp_path / "app.py").write_text("def f(): pass\n")
+    client = _ScriptedClient([LLMResponse(summary="unused")])
+    evaluator = _make_evaluator(tmp_path, client)
+    step = SequenceStep(
+        step_id="00_gate",
+        complexity="routine_coding",
+        low_level_tools=("run_bash",),
+        success_command="true",
+        expected_outputs=("app.py",),
+    )
+    result = evaluator.evaluate_morphism(step, _contract())
+
+    assert isinstance(result, ProofSuccess)
+    # The verifier's ledger now contains the gate's command — proves the
+    # short-circuit went through verifier.verify() (not just an isolated
+    # path-existence test) and verifier.verify() extended the ledger as
+    # documented at verifier.py line ~129.
+    ledger_step_ids = [step_id for step_id, _cmd in evaluator.verifier.ledger]
+    assert "00_gate" in ledger_step_ids

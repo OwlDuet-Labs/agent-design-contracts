@@ -431,6 +431,46 @@ class MorphismEvaluator:
         # default) means "use the worker default". Mirrors the Phase 8.5.1
         # max_tokens pattern.
         effective_max_turns = block.max_turns if block.max_turns > 0 else self.max_turns
+
+        # Phase 8.5.8c — pre-turn verifier short-circuit for satisfied gates.
+        #
+        # Some steps are satisfied by the workspace state BEFORE any LLM
+        # turn runs. The canonical case is a refinement
+        # ``00_baseline_preservation_gate``: the parent workspace already
+        # satisfies ``success_command`` (e.g. ``uv run pytest tests/``)
+        # and the gate's only job is to confirm that. Without this
+        # short-circuit the worker spends LLM turns making the model "do"
+        # something for a step that needs no work, then either thrashes
+        # (model issues redundant ``ls`` commands until the breaker fires)
+        # or exhausts MAX_TURNS.
+        #
+        # Eligibility rule: short-circuit ONLY when the step declares
+        # ``expected_outputs`` AND every declared output already exists on
+        # disk. This narrowly targets refinement gates (which always
+        # declare expected_outputs and inherit them from the parent
+        # workspace) without affecting greenfield tests that use
+        # ``success_command="true"`` purely to assert dispatch behavior —
+        # those steps don't declare expected_outputs and so won't trigger
+        # the short-circuit.
+        #
+        # We pass ``step_started_at=0.0`` to the verifier so its
+        # file-presence freshness check passes trivially (any real mtime
+        # is > 0). The freshness check is meant to catch "the LLM didn't
+        # write the files this step", which is meaningful only AFTER the
+        # first turn. Pre-turn, we only care that the success_command and
+        # cumulative ledger are currently green. Any subsequent in-loop
+        # verify still uses ``self.step_started_at`` so freshness is
+        # enforced for post-turn outcomes.
+        if _eligible_for_pre_turn_shortcut(block, self.workspace.repo_root):
+            pre_turn_outcome = self.verifier.verify(block, step_started_at=0.0)
+            if pre_turn_outcome.passed:
+                sha = self.workspace.commit(f"adc-harness: {block.step_id}")
+                return ProofSuccess(
+                    git_sha=sha,
+                    step_id=block.step_id,
+                    summary="pre_turn_verifier_passed",
+                )
+
         for turn in range(effective_max_turns):
             turn_started_at = time.time()
             self.tracer.emit(
@@ -674,6 +714,37 @@ class MorphismEvaluator:
                 wallclock_iso=_iso_now(),
             )
         )
+
+
+def _eligible_for_pre_turn_shortcut(block: SequenceStep, repo_root: str) -> bool:
+    """Predicate: is this step a candidate for pre-turn verifier short-circuit?
+
+    A step qualifies when (a) it declares at least one ``expected_outputs``
+    path AND (b) every declared path resolves to an existing file or
+    directory on disk before any LLM turn runs.
+
+    This narrowly targets the refinement-gate case (parent workspace
+    pre-populates ``app.py`` / ``tests/`` and the gate's job is just to
+    confirm those still satisfy the success command). Greenfield steps
+    that don't declare expected_outputs — which includes every existing
+    test fake using ``success_command="true"`` — are NOT eligible, so
+    those tests remain orthogonal to this fast path.
+
+    Returning True does NOT itself guarantee a short-circuit; the caller
+    still runs the verifier (with the freshness check disabled) and only
+    short-circuits on ``passed=True``. The two-stage design keeps the
+    expensive sandbox call out of the predicate so unit tests can exercise
+    eligibility without touching the verifier.
+    """
+    import pathlib
+
+    if not block.expected_outputs:
+        return False
+    for rel_path in block.expected_outputs:
+        abs_path = pathlib.Path(repo_root) / rel_path
+        if not abs_path.exists():
+            return False
+    return True
 
 
 def _maybe_yield(

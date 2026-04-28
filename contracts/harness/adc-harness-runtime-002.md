@@ -293,6 +293,27 @@ def evaluate_morphism(block: SequenceStep, contract: ADCContract) -> Computation
 
   # Phase 8.5.4: per-step override wins; default 20.
   effective_max_turns = block.max_turns if block.max_turns > 0 else MAX_TURNS
+
+  # Phase 8.5.8c: pre-turn verifier short-circuit. A step whose declared
+  # expected_outputs ALL exist on disk before any LLM turn runs is a
+  # candidate for immediate resolution: if the verifier passes (with
+  # freshness check disabled — pre-turn we cannot demand mtime > now),
+  # return ProofSuccess in zero turns. This is the refinement
+  # baseline-preservation-gate case (parent workspace pre-populates the
+  # files; gate's job is just to confirm the parent's tests still pass).
+  # Without this short-circuit the worker spends LLM turns on a satisfied
+  # gate, then thrashes (model issues redundant ls / verify commands until
+  # the breaker fires). Steps with no expected_outputs are NOT eligible —
+  # this is opt-in via the existing Phase 8.4 expected_outputs contract.
+  if eligible_for_pre_turn_shortcut(block, repo_root):
+    pre = verifier.verify(block, step_started_at=0.0)
+    if pre.passed:
+      sha = workspace.commit(f"adc-harness: {block.step_id}")
+      return ProofSuccess(
+        git_sha=sha, step_id=block.step_id,
+        summary="pre_turn_verifier_passed",
+      )
+
   for turn in range(effective_max_turns):
     # Bottom-Anchoring: pop and re-append global_rules so they sit in the recency window
     context = bottom_anchor_global_rules(context, contract.global_rules)
@@ -342,6 +363,10 @@ def evaluate_morphism(block: SequenceStep, contract: ADCContract) -> Computation
 - `bottom_anchor_global_rules` MUST be called every turn — never cached, never skipped.
 - The loop is bounded by `effective_max_turns = block.max_turns or self.max_turns` (Phase 8.5.4). The class-level default is `MAX_TURNS = 20` (was 12 prior to Phase 8.5.4 — the v5 sweep showed productive coding work consistently needing 14-18 turns). Exhaustion is a typed mismatch, not an infinite loop. The three-signal thrashing detector (`detect_thrashing`) is the bound that matters for runaway loops; `MAX_TURNS` is a backstop for productive-but-slow runs.
 - Per-step override: `SequenceStep.max_turns > 0` wins over the worker's class-level default. `0` (the SequenceStep default) means "use the worker default". Mirrors the `max_tokens` per-step pattern.
+- **Loop termination on verifier pass (Phase 8.5.8c):** Two distinct exit paths now resolve a step to `ProofSuccess`:
+  1. **Pre-turn short-circuit:** If `eligible_for_pre_turn_shortcut(block, repo_root)` is True (i.e. `block.expected_outputs` is non-empty AND every declared output already exists on disk) AND the verifier passes with `step_started_at=0.0` (freshness check disabled — pre-turn cannot demand mtime > now), return `ProofSuccess` in **zero LLM turns**, with `summary="pre_turn_verifier_passed"`. This handles the refinement baseline-preservation-gate case.
+  2. **In-loop verifier pass:** After every turn's tool dispatch, the verifier runs with the captured `self.step_started_at` (freshness enforced). A `passed=True` outcome IMMEDIATELY resolves to `ProofSuccess` — the loop does NOT continue to the next turn after a pass. (This invariant was always true in the implementation but was previously implicit in the contract; making it explicit so any future refactor preserves it.)
+  - Eligibility for the pre-turn short-circuit is opt-in via `expected_outputs`. Steps with no declared outputs continue to dispatch the LLM normally on turn 0 (preserves greenfield test-fake behavior with `success_command="true"` etc.).
 
 **Parity:**
 - **Implementation Scope:** `src/adc_harness/worker.py::MorphismEvaluator.evaluate_morphism`
@@ -353,6 +378,11 @@ def evaluate_morphism(block: SequenceStep, contract: ADCContract) -> Computation
   - `tests/test_worker.py::test_global_rules_re_anchored_each_turn`
   - `tests/test_worker.py::test_default_max_turns_is_20`
   - `tests/test_worker.py::test_max_turns_per_step_override`
+  - `tests/test_worker.py::test_evaluator_resolves_proof_success_immediately_on_pre_turn_verifier_pass` (Phase 8.5.8c)
+  - `tests/test_worker.py::test_evaluator_does_not_short_circuit_when_expected_output_missing` (Phase 8.5.8c)
+  - `tests/test_worker.py::test_evaluator_does_not_short_circuit_when_step_has_no_expected_outputs` (Phase 8.5.8c)
+  - `tests/test_worker.py::test_eligible_for_pre_turn_shortcut_predicate` (Phase 8.5.8c)
+  - `tests/test_worker.py::test_evaluator_short_circuit_extends_verifier_ledger` (Phase 8.5.8c)
 
 ### [Algorithm: Bottom-Anchoring of Global Rules] <adc-harness-runtime-algo-03>
 Long contexts attenuate early constraints. Bottom-Anchoring guarantees the inviolable `global_rules` block sits inside the model's recency window every turn, regardless of how many tool-result messages have accumulated.
