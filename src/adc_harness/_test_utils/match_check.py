@@ -63,6 +63,12 @@ DEFAULT_VARIANT_REGISTRY: dict[str, tuple[str, ...]] = {
         "WorkspaceUnchanged",
         "LLMUsage",
     ),
+    # Phase 9: SCBench Agent plugin per-checkpoint outcomes.
+    "CheckpointOutcome": (
+        "CheckpointSuccess",
+        "CheckpointFailure",
+        "CheckpointBudgetCapped",
+    ),
 }
 
 
