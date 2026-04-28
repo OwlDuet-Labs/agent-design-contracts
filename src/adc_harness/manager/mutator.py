@@ -63,16 +63,23 @@ class ContractMutator:
         mutation_history: tuple[Mutation, ...] = (),
         mode: str = "novel",
     ) -> MutationResult:
-        # Mode gating: only novel mode mutates; routine mode treats TypeMismatch
-        # as a terminal user-surfaced result per the contract.
-        if mode != "novel":
+        # Mode gating: only ``novel`` and ``refactor`` modes mutate. Phase
+        # 8.5.7 added ``refactor`` to this list — refactor's temp coordination
+        # contract IS exploratory (mutations belong here, not at the role
+        # level). ``routine`` and ``refine`` treat TypeMismatch as terminal:
+        # routine because the user asked to execute an existing contract
+        # verbatim; refine because the refiner role has already done the
+        # mutation work and re-running the mutator would re-litigate that.
+        if mode not in {"novel", "refactor"}:
             return MutationResult(
                 mutated=current,
                 mutation=Mutation(
                     rule_applied="forward_to_user",
                     step_id_before=mismatch.step_id,
                     step_ids_after=(mismatch.step_id,),
-                    rationale="routine mode: do not mutate the user's stated artifact",
+                    rationale=(
+                        f"{mode} mode: do not mutate the user's stated artifact"
+                    ),
                 ),
                 budget_consumed=False,
             )

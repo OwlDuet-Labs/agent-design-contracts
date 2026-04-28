@@ -34,14 +34,18 @@ The manager is a role-prompt at `roles/harness_manager.md` that drives a planner
 - **Implementation Scope:** `src/adc_harness/manager/`
   - `src/adc_harness/manager/contract_schema.py` — `DraftContract` (mirrors `ADCContract` from core, adds validation helpers)
   - `src/adc_harness/manager/bridge.py` — `invoke_adc_compiler` subprocess wrapper
-  - `src/adc_harness/manager/mutator.py` — `ContractMutationOnTypeMismatch` rules
+  - `src/adc_harness/manager/mutator.py` — `ContractMutationOnTypeMismatch` rules (mode-gated for novel + refactor)
   - `src/adc_harness/manager/triage.py` — `EscalationTriage` rules
-- **Role Prompt:** `roles/harness_manager.md`
+  - `src/adc_harness/manager/loop.py` — four-mode dispatch (Phase 8.5.7)
+  - `src/adc_harness/manager/refine.py` — refine-mode helpers (Phase 8.5.7)
+  - `src/adc_harness/manager/refactor.py` — refactor-mode helpers (Phase 8.5.7)
+- **Role Prompt:** `roles/harness_manager.md` (manager-side cognition); `roles/refiner.md` (refine mode); `roles/refactorer.md` (refactor mode); `roles/contract_writer.md` (novel mode)
 - **Tests:**
   - `tests/test_bridge.py`
   - `tests/test_mutator.py`
   - `tests/test_triage.py`
   - `tests/test_harness_manager.py`
+  - `tests/test_manager_modes.py` — refine + refactor mode coverage (Phase 8.5.7)
 
 ---
 
@@ -212,9 +216,11 @@ Deterministic rules the HarnessManager applies when the bridge returns `TypeMism
 - `mutation_history: tuple[Mutation, ...]` — previous mutations on this user-request
 - `mode: str` — the active operating mode (`"routine"` or `"novel"`) propagated from the dispatcher's handoff instructions
 
-**Mode Gating:** This algorithm runs ONLY when `mode == "novel"`. In routine mode the manager treats a `TypeMismatch` as a terminal user-surfaced result (the user asked to execute an existing contract verbatim; mutating it would silently rewrite the user's stated artifact). When `mode == "routine"`, the bridge return is forwarded to the user with the failing step, trace, and rollback SHA, and the mutation budget is NOT consumed.
+**Mode Gating (Phase 8.5.7 expanded):** This algorithm runs when `mode in {"novel", "refactor"}` — both modes are exploratory (`novel` drafts a fresh contract; `refactor` drafts a throwaway temp contract). When `mode in {"routine", "refine"}`, the bridge return is forwarded to the user with the failing step, trace, and rollback SHA, and the mutation budget is NOT consumed:
+- `routine`: the user asked to execute an existing contract verbatim; mutating it would silently rewrite the user's stated artifact.
+- `refine`: the refiner role has already done the mutation work; re-running the mutator would re-litigate the refiner's choices.
 
-**Rules (priority order, novel mode only):**
+**Rules (priority order, novel + refactor modes only):**
 
 1. **Decompose the failing step** — If the failing step has `complexity == "complex_logic"` or `complexity == "planning"` AND it has not yet been decomposed in `mutation_history`: split the step into 2 or more sub-steps with `complexity == "routine_coding"` (where possible) and tighter individual `success_command`s. Justification: the worker is overwhelmed by scope.
 2. **Tighten low_level_tools** — If `mismatch.compiler_trace` shows the worker invoked a tool not strictly needed for the step (e.g., `run_bash` when only `read_file` + `edit_hunk` were appropriate): rewrite the failing step's `low_level_tools` to remove the over-broad tool. Justification: tool sprawl invites speculative edits.
@@ -278,17 +284,136 @@ Deterministic rules the HarnessManager applies when the bridge returns `Escalati
   - `tests/test_triage.py::test_unknown_category_surfaces_with_tag`
   - `tests/test_triage.py::test_first_match_wins`
 
+### [Algorithm: RefineMode] <adc-harness-manager-algo-03>
+Deterministic dispatch the manager applies when `mode="refine"`. Phase 8.5.7 addition.
+
+**Inputs:**
+- `target_contract_id: str` — the contract being refined (MUST be non-empty; an empty value is a dispatcher mis-routing and the manager surfaces to the user)
+- `refinement_prompt: str` — the user's verbatim refinement request
+- `parent: DraftContract` — the existing contract loaded from `target_contract_id`
+
+**Algorithm:**
+```
+def run_refine_mode(target_contract_id, refinement_prompt, parent) -> ManagerOutcome:
+  if not target_contract_id:
+    return surface_to_user("refine mode requires non-empty target_contract_id")
+
+  # PHASE 1 (elicitation): trivial — the dispatcher already resolved
+  # target_contract_id; just confirm the file exists.
+  contract_path = locate_contract(target_contract_id)
+  if not contract_path.exists():
+    return surface_to_user(f"contract {target_contract_id!r} not found on disk")
+
+  # PHASE 2 (drafting): REPLACED by the refiner role's output.
+  # The refiner reads the parent + refinement_prompt and emits a
+  # refined DraftContract. The manager does NOT draft itself.
+  refined = invoke_refiner(parent, refinement_prompt)
+
+  # Baseline preservation: refiner MUST NOT silently strip inherited
+  # global rules. The baseline merge restores any dropped rule.
+  refined = apply_refinement_baseline(parent, refined)
+
+  # PHASE 3 (compilation): identical to other modes. TypeMismatch is
+  # TERMINAL in refine mode (no internal mutation cycle); the refiner
+  # gets to revise on the next dispatcher → manager handoff.
+  return run_manager_loop(refined, contract_path, bridge, mode="refine")
+```
+
+**Mode-gate behavior:**
+- `TypeMismatch` returned by the bridge → forwarded to user (`status="halted_on_mismatch"`); mutation budget NOT consumed.
+- `ProofSuccess` → terminate normally with the refined contract written to `target_contract_id`'s path (overwriting the parent in place).
+- `Escalation` → triaged via the standard `[Algorithm: EscalationTriage] <adc-harness-manager-algo-02>`; `ambiguous_constraint` and `architectural_conflict` surface to user.
+- `CompilerPanic` → surface immediately (same as all modes).
+
+**Why no internal mutation cycle:** The refiner role has already done the mutation work. Re-running the mutator inside the manager would re-litigate that work; better to forward TypeMismatch to the user (or the next refiner cycle in an automated pipeline) than to silently override the refiner's choices.
+
+**Parity:**
+- **Implementation Scope:** `src/adc_harness/manager/refine.py::RefineRequest`, `src/adc_harness/manager/refine.py::apply_refinement_baseline`, `src/adc_harness/manager/refine.py::is_refine_mode`, `src/adc_harness/manager/loop.py::run_manager_loop` (refine-mode branch)
+- **Role Prompt:** `roles/refiner.md`
+- **Tests:**
+  - `tests/test_manager_modes.py::test_refine_mode_proof_success_terminates`
+  - `tests/test_manager_modes.py::test_refine_mode_type_mismatch_forwards_to_user`
+  - `tests/test_manager_modes.py::test_refine_mode_compiler_panic_no_retry`
+  - `tests/test_manager_modes.py::test_refine_request_parses_from_handoff_instructions`
+  - `tests/test_manager_modes.py::test_apply_refinement_baseline_restores_dropped_inherited_rules`
+  - `tests/test_manager_modes.py::test_apply_refinement_baseline_preserves_refiner_additions`
+
+### [Algorithm: RefactorMode] <adc-harness-manager-algo-04>
+Deterministic dispatch the manager applies when `mode="refactor"`. Phase 8.5.7 addition.
+
+**Inputs:**
+- `target_modules: tuple[str, ...]` — file paths or contract ids being refactored (MUST be non-empty)
+- `refactor_prompt: str` — the user's verbatim refactor request
+
+**Algorithm:**
+```
+def run_refactor_mode(target_modules, refactor_prompt) -> ManagerOutcome:
+  if not target_modules:
+    return surface_to_user("refactor mode requires non-empty target_modules")
+
+  # PHASE 1 (elicitation): the refactorer reads the target modules to
+  # ground its understanding of the current code.
+
+  # PHASE 2 (drafting): the refactorer drafts a TEMPORARY coordination
+  # contract under contracts/refactoring/. The temp contract owns a
+  # sequence of small refactor steps; component contracts (the modules
+  # being refactored) are referenced via target_modules but NOT yet
+  # modified.
+  temp_contract = invoke_refactorer(target_modules, refactor_prompt)
+  temp_path = temp_contract_path_for(workspace_root, slug=derive_slug(target_modules))
+  write_contract_file(temp_path, temp_contract)
+
+  # PHASE 3 (compilation): the temp contract IS exploratory.
+  # Mutations are appropriate; mode="refactor" gates the same
+  # ContractMutationOnTypeMismatch rules as mode="novel".
+  outcome = run_manager_loop(temp_contract, temp_path, bridge, mode="refactor")
+
+  # On ProofSuccess (auditor's COMPLETE signal): the temp coordination
+  # contract MUST be deleted (it's scaffolding, not a permanent design
+  # artifact). On any other variant: preserve the temp contract for the
+  # next iteration / human review.
+  if finalize_refactor(outcome.final_result):
+    delete_temp_contract(temp_path)
+
+  return outcome
+```
+
+**Temp contract naming:** `contracts/refactoring/refactor-{slug}-adc-{seq:03d}.md`. `slug` is derived from `target_modules` (e.g., "auth-cleanup" for `("src/auth.py", "src/auth_helpers.py")`); `seq` is the per-workspace counter.
+
+**Why mutations are appropriate here:** Unlike `refine` mode (which mutates a USER-supplied contract — re-litigating the user's work would be wrong), `refactor` mode operates on a contract the REFACTORER drafted moments earlier. The temp contract is throwaway; mutating it during compilation is the correct exploratory loop. Same `MAX_MUTATIONS = 3` budget applies; on exhaustion the temp contract survives as the human-escalation artifact.
+
+**Parity:**
+- **Implementation Scope:** `src/adc_harness/manager/refactor.py::RefactorRequest`, `src/adc_harness/manager/refactor.py::temp_contract_path_for`, `src/adc_harness/manager/refactor.py::finalize_refactor`, `src/adc_harness/manager/refactor.py::is_refactor_mode`, `src/adc_harness/manager/loop.py::run_manager_loop` (refactor-mode branch)
+- **Role Prompt:** `roles/refactorer.md`
+- **Tests:**
+  - `tests/test_manager_modes.py::test_refactor_mode_proof_success_terminates`
+  - `tests/test_manager_modes.py::test_refactor_mode_mutates_on_type_mismatch_like_novel`
+  - `tests/test_manager_modes.py::test_refactor_request_parses_from_handoff_instructions`
+  - `tests/test_manager_modes.py::test_temp_contract_path_for_uses_canonical_directory`
+  - `tests/test_manager_modes.py::test_finalize_refactor_returns_true_only_on_proof_success`
+
 ---
 
 ### [Agent: HarnessManager] <adc-harness-manager-agent-01>
 The conversational architect persona. The Actor in the Actor–Compiler split. Operates the deterministic Compiler as a single tool and resolves its returns by mutating the ADC contract file.
 
-**Operating Modes.** A single agent with two operating modes triggered by the upstream dispatcher (see `adc-harness-dispatcher-005.md`):
+**Operating Modes.** A single agent with FOUR operating modes (Phase 8.5.7 expanded from two to four) triggered by the upstream dispatcher (see `adc-harness-dispatcher-005.md`):
 
-- **Routine mode** (`mode="routine"`) — invoked when the user request maps to executing an already-existing ADC contract under `contracts/`. In this mode the manager skips PHASE 2 (drafting) and goes straight from PHASE 1 (locate the existing contract via `[Tool: list_adc_contracts] <adc-harness-dispatcher-tool-02>`) to PHASE 3 (compilation). Cheap-tier model (Haiku/Flash) is sufficient for routine mode.
-- **Novel mode** (`mode="novel"`) — invoked when the request requires drafting a new ADC contract from prose. This is the full three-phase loop below. Planner-tier model (Opus/Pro) required.
+- **Routine mode** (`mode="routine"`) — invoked when the user request maps to executing an already-existing ADC contract under `contracts/`. In this mode the manager skips PHASE 2 (drafting) and goes straight from PHASE 1 (locate the existing contract via `[Tool: list_adc_contracts] <adc-harness-dispatcher-tool-02>`) to PHASE 3 (compilation). Cheap-tier model (Haiku/Flash) is sufficient. TypeMismatch is terminal (forwarded to user); the user's stated artifact is NOT mutated.
+- **Novel mode** (`mode="novel"`) — invoked when the request requires drafting a brand-new ADC contract from prose via `roles/contract_writer.md`. Full three-phase loop below. Planner-tier model (Opus/Pro) required. Mutation budget consumed on TypeMismatch.
+- **Refine mode** (`mode="refine"`, NEW Phase 8.5.7) — invoked when the request modifies an EXISTING contract via `roles/refiner.md`. The refiner reads `target_contract_id`, applies the refinement, and emits an updated contract. PHASE 2 is replaced with the refiner's output (NOT a fresh draft). PHASE 3 compiles the refined contract; TypeMismatch is terminal (forwarded to user — the next refiner cycle revises). Cheaper-tier model is sufficient (`complexity: routine_coding`); the refiner role does the work, not the manager. See `[Algorithm: RefineMode] <adc-harness-manager-algo-03>`.
+- **Refactor mode** (`mode="refactor"`, NEW Phase 8.5.7) — invoked when the request refactors across one or more existing modules via `roles/refactorer.md` using a TEMPORARY coordination contract under `contracts/refactoring/`. Mixed-tier (planner-tier for orchestration, routine_coding for individual edits). The temp coordination contract IS exploratory (refactorer drafted it specifically for this run); mutations are appropriate during compilation. On `ProofSuccess`, the temp contract is marked for deletion (the auditor's COMPLETE signal). See `[Algorithm: RefactorMode] <adc-harness-manager-algo-04>`.
 
-The dispatcher selects mode and passes it via `[Tool: handoff_to_agent] <adc-harness-dispatcher-tool-01>` instructions. The same Python helpers, role prompt, and constraints govern both modes; only the active phases and the model tier change. This avoids duplicating the agent across two contracts.
+The dispatcher selects mode and passes it via `[Tool: handoff_to_agent] <adc-harness-dispatcher-tool-01>` instructions. The same Python helpers, role prompt, and constraints govern all four modes; only the active phases and the model tier change. This avoids duplicating the agent across four contracts.
+
+**Mode → mutation behavior matrix:**
+
+| Mode | TypeMismatch behavior | Mutation budget consumed | Active role prompt |
+|---|---|---|---|
+| `routine` | Forward to user (no mutation) | No | (manager-only) |
+| `novel` | ContractMutationOnTypeMismatch | Yes | `roles/contract_writer.md` |
+| `refine` | Forward to user (no mutation) | No | `roles/refiner.md` |
+| `refactor` | ContractMutationOnTypeMismatch | Yes | `roles/refactorer.md` |
 
 **Persona:** Disciplined planner. Treats every novel-mode user request as ambiguous until it can be expressed as a deterministic ADC contract. Never writes implementation code. Never declares a task done until `ProofSuccess`. Talks plainly to the user; talks rigorously to the Compiler.
 
@@ -495,9 +620,59 @@ pytest tests/test_harness_manager.py::test_routine_mode_skips_drafting
 2. The manager does NOT construct a `DraftContract`, does NOT call `DraftContract.validate()`, and does NOT write any contract file. PHASE 2 is fully skipped.
 3. The manager invokes `invoke_adc_compiler(contract_path="contracts/foo/adc-foo-001.md")` with the path verbatim from the handoff instructions.
 4. **Case (a):** Bridge returns `ProofSuccess` → manager produces a PR-ready summary message containing `final_git_sha`, `verified_invariants`, and the contract path. Mutation budget consumed: 0 of 3.
-5. **Case (b):** Bridge returns `TypeMismatch` → manager surfaces the mismatch to the user (failed step, failed command, truncated trace, rollback SHA) WITHOUT invoking `[Algorithm: ContractMutationOnTypeMismatch] <adc-harness-manager-algo-01>` and WITHOUT re-invoking the bridge. Mutation budget consumed: 0 of 3 (mutation is gated on `mode == "novel"`).
+5. **Case (b):** Bridge returns `TypeMismatch` → manager surfaces the mismatch to the user (failed step, failed command, truncated trace, rollback SHA) WITHOUT invoking `[Algorithm: ContractMutationOnTypeMismatch] <adc-harness-manager-algo-01>` and WITHOUT re-invoking the bridge. Mutation budget consumed: 0 of 3 (mutation is gated on `mode in {"novel", "refactor"}`).
 6. The model tier requested via `[Tool: DynamicModelRouter] <adc-harness-core-tool-01>` is `"routine_coding"` (cheap tier), per `[Agent: HarnessManager] <adc-harness-manager-agent-01>` operating-modes section.
 
 **Parity:**
 - **Implementation Scope:** `src/adc_harness/manager/mutator.py` (mode-gating in `ContractMutator.apply`), `roles/harness_manager.md` (routine-mode branch)
 - **Tests:** `tests/test_harness_manager.py::test_routine_mode_skips_drafting`
+
+### [TestScenario: HarnessManager Refine Mode Execution] <adc-harness-manager-test-09>
+The manager receives a `mode="refine"` handoff with an explicit `target_contract_id`. Verifies that `TypeMismatch` is forwarded to the user without internal mutation (the refiner role gets the next cycle).
+
+**Acceptance Command:**
+```
+pytest tests/test_manager_modes.py::test_refine_mode_type_mismatch_forwards_to_user
+pytest tests/test_manager_modes.py::test_apply_refinement_baseline_restores_dropped_inherited_rules
+```
+
+**Pass Criteria:**
+1. Bridge returns `TypeMismatch` → manager surfaces with `status="halted_on_mismatch"`; bridge invoked exactly once (no retry); mutation budget consumed: 0.
+2. Bridge returns `ProofSuccess` → manager terminates with `status="proof_success"`; the refined contract is the artifact.
+3. `apply_refinement_baseline` restores any inherited global rule the refiner silently dropped while preserving the refiner's own additions.
+4. `RefineRequest.from_instructions` extracts `target_contract_id`, `prompt`, `rationale` from the handoff dict; missing fields produce empty defaults (no crash).
+
+**Parity:**
+- **Implementation Scope:** `src/adc_harness/manager/refine.py`, `src/adc_harness/manager/loop.py` (refine-mode branch)
+- **Tests:**
+  - `tests/test_manager_modes.py::test_refine_mode_proof_success_terminates`
+  - `tests/test_manager_modes.py::test_refine_mode_type_mismatch_forwards_to_user`
+  - `tests/test_manager_modes.py::test_refine_mode_compiler_panic_no_retry`
+  - `tests/test_manager_modes.py::test_refine_request_parses_from_handoff_instructions`
+  - `tests/test_manager_modes.py::test_apply_refinement_baseline_restores_dropped_inherited_rules`
+  - `tests/test_manager_modes.py::test_apply_refinement_baseline_preserves_refiner_additions`
+
+### [TestScenario: HarnessManager Refactor Mode Execution] <adc-harness-manager-test-10>
+The manager receives a `mode="refactor"` handoff with non-empty `target_modules`. Verifies that mutations DO consume the budget (like novel mode) and that the temp coordination contract path follows the canonical convention.
+
+**Acceptance Command:**
+```
+pytest tests/test_manager_modes.py::test_refactor_mode_mutates_on_type_mismatch_like_novel
+pytest tests/test_manager_modes.py::test_temp_contract_path_for_uses_canonical_directory
+```
+
+**Pass Criteria:**
+1. Bridge returns `TypeMismatch` then `ProofSuccess` → manager applies one `decompose` mutation (same rules as novel mode); `status="proof_success"`; mutation budget consumed: 1.
+2. `temp_contract_path_for(workspace, "auth-cleanup")` returns a path under `contracts/refactoring/refactor-auth-cleanup-adc-001.md`.
+3. `finalize_refactor(ProofSuccess)` returns `True`; all other variants return `False` (temp contract preserved on non-success).
+4. `RefactorRequest.is_valid()` returns `False` for empty `target_modules` (mis-routing protection).
+
+**Parity:**
+- **Implementation Scope:** `src/adc_harness/manager/refactor.py`, `src/adc_harness/manager/loop.py` (refactor-mode branch)
+- **Tests:**
+  - `tests/test_manager_modes.py::test_refactor_mode_proof_success_terminates`
+  - `tests/test_manager_modes.py::test_refactor_mode_mutates_on_type_mismatch_like_novel`
+  - `tests/test_manager_modes.py::test_refactor_request_parses_from_handoff_instructions`
+  - `tests/test_manager_modes.py::test_refactor_request_invalid_when_target_modules_empty`
+  - `tests/test_manager_modes.py::test_temp_contract_path_for_uses_canonical_directory`
+  - `tests/test_manager_modes.py::test_finalize_refactor_returns_true_only_on_proof_success`

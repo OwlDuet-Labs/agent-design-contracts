@@ -10,6 +10,20 @@ CompilerPanic`` can be unit-tested. The loop honors:
 - ADC-IMPLEMENTS: adc-harness-manager-constraint-02 (Synchronous Manager — blocking calls)
 - ADC-IMPLEMENTS: adc-harness-manager-constraint-03 (Coproducts Only at the Bridge)
 - ADC-IMPLEMENTS: adc-harness-manager-constraint-04 (Bounded Mutation Budget — MAX_MUTATIONS)
+
+Phase 8.5.7: expanded mode dispatch from {routine, novel} to
+{routine, novel, refine, refactor}. Mode semantics:
+
+- ``routine``  — execute existing contract verbatim; TypeMismatch is
+  terminal (forwarded to user); no mutation budget consumption.
+- ``novel``    — full mutation cycle (decompose / tighten / clarify /
+  prepend) up to MAX_MUTATIONS=3; then escalate.
+- ``refine``   — like routine: the refiner role produces a refined
+  contract BEFORE this loop runs; the loop just compiles. TypeMismatch
+  forwards to user (the refiner gets to revise on the next handoff cycle).
+- ``refactor`` — like novel: the temp coordination contract may need
+  mutations during compilation; on success the caller deletes the temp
+  contract (see ``manager/refactor.py::finalize_refactor``).
 """
 from __future__ import annotations
 
@@ -83,8 +97,13 @@ def run_manager_loop(
                     final_contract=state.contract,
                 )
             case TypeMismatch():
-                if mode != "novel":
-                    # Routine mode: forward to user, no mutation.
+                # Phase 8.5.7: only ``novel`` and ``refactor`` modes mutate.
+                # ``routine`` and ``refine`` forward TypeMismatch to the user
+                # so the upstream agent (refiner / contract author) can revise.
+                # The mutator's mode-gate handles ``routine``; ``refine`` is
+                # gated here because the refiner has already done its work and
+                # internal mutation would re-litigate the refiner's output.
+                if mode not in {"novel", "refactor"}:
                     return ManagerOutcome(
                         status="halted_on_mismatch",
                         final_result=result,
