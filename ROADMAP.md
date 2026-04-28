@@ -16,6 +16,7 @@ We are building `adc-typed-harness` — a deterministic, programmatic Python exe
 | `adc-harness-block-index-006` | `contracts/harness/adc-harness-block-index-006.md` | proposed | Queryable block index: `lookup_block` slice retrieval for `MorphismEvaluator`, `rebuild_block_index`, `IndexLookupResult` Coproduct |
 | `adc-harness-tracing-007` | `contracts/harness/adc-harness-tracing-007.md` | proposed | Benchmark-grade JSONL tracing: `TraceEvent` Coproduct (9 variants), `Tracer`/`NullTracer`, `replay`, `summarize` → bench-compatible row |
 | `adc-harness-budget-008` | `contracts/harness/adc-harness-budget-008.md` | proposed | Out-of-process cost / wall-clock kill-switch: `BudgetCap`, `BudgetReport`, `BudgetWatcher` (threaded JSONL tailer), `guarded_invoke` |
+| `adc-harness-scbench-009` | `contracts/harness/adc-harness-scbench-009.md` | proposed | SCBench Agent plugin: `AdcHarnessAgent` + checkpoint→contract translation + `TraceSummary`→`UsageTracker` mapping |
 
 ## Execution Phases
 
@@ -156,47 +157,26 @@ Wire-validation before any live calls. Implements `BudgetWatcher` (`src/adc_harn
 - **Validation gate:** `pytest tests/e2e/test_smoke.py tests/budget/`
 - **Cost ceiling:** $0 (no LLM)
 
-### Phase 8.2 — Single Live Task ($2 cap)
-First real-API run. Translate `adc-task-001-rest-api` from `../iterate-bench/swe_bench_adc/tasks/adc_tasks.jsonl` into an ADCContract YAML, run via `python -m adc_harness.runtime` wrapped in `BudgetWatcher` with `max_cost_usd=2.00`, `max_wall_seconds=300`. Use `$ANTHROPIC_ITERATE_BENCH_API_KEY`. Capture full TraceSummary; verify watcher fires correctly on simulated overrun (test mode).
-- **Validation gate:** task completes ProofSuccess OR watcher cleanly aborts under cap; final cost recorded
-- **Cost ceiling:** $2 (hard cap), $0.50 (expected)
+### Phases 8.2–8.6 — iterate-bench Live Sweeps (SUPERSEDED by Phase 9)
+Original sequence: 8.2 single live task ($2 cap, $0.50 expected); 8.3 three monitored live tasks ($10 cap, $3 expected); 8.4 iterate-bench adapter (no LLM); 8.5 eight-task simple sweep ($20 cap, $10 expected); 8.6 full 48-task comparison sweep ($100 cap, $50 expected). All five SUPERSEDED for the comparison goal by Phase 9 (SCBench substrate); kept in roadmap as historical lineage. Comparison effort flows through SCBench, not iterate-bench's bespoke runner. **Validation gates / cost caps preserved in git history** (commit `434babd` Phase 8 contract).
 
-### Phase 8.3 — Three Monitored Live Tasks ($10 cap)
-Sequential execution of 3 simple tasks with `[y/n]` interactive gate between each. Compare per-task cost / duration / token use against the `sequential_workflow.py` baseline if previously recorded in `evaluations/`.
-- **Validation gate:** all 3 complete; cost variance documented
-- **Cost ceiling:** $10 (hard cap across all 3), $3 (expected)
+### Phase 9 — SCBench Integration
+Pivot comparison substrate from iterate-bench (Phases 8.5.1–8.5.8c accumulated 8+ sub-phases of integration sediment: path conventions, parent-workspace layout, claude CLI cost-reporting gaps, mtime-freshness conflicts) to `SlopCodeBench` — purpose-built for iterative-refinement measurement with Docker isolation, uv tooling, a documented `Agent` ABC plugin, a built-in `claude_code` baseline, and a public leaderboard. Harness internals (`WorkspaceManager`, `MorphismEvaluator`, `HarnessManager`, `BudgetWatcher`, MinHash detector, Phase 8 tracing) reused as-is; this phase wires a thin SCBench plugin.
+- **Contract sections:** `adc-harness-scbench-009.md` — `[Rationale]` `<adc-harness-scbench-rat-01>`; `[Agent: AdcHarnessAgent]` `<adc-harness-scbench-agent-01>` (implements SCBench `Agent` ABC: `_from_config`/`setup`/`run`/`reset`/`save_artifacts`/`cleanup`); `[DataModel: ScbenchAgentConfig]` `<adc-harness-scbench-dm-01>`; `[DataModel: CheckpointOutcome]` `<adc-harness-scbench-dm-02>` (3-variant Coproduct: `CheckpointSuccess | CheckpointFailure | CheckpointBudgetCapped`); `[Algorithm: CheckpointToContractTranslation]` `<adc-harness-scbench-algo-01>` (task string → 3-step ADCContract); `[Algorithm: TraceSummaryToUsageTracker]` `<adc-harness-scbench-algo-02>`; `[Algorithm: BoundaryArtifactSerialization]` `<adc-harness-scbench-algo-03>`; `[Constraint: SCBench Owns The Session]` `<adc-harness-scbench-cons-01>`; `[Constraint: Workspace Linear Per Checkpoint, Not Across]` `<adc-harness-scbench-cons-02>` (rollback inside checkpoint OK; ACROSS forbidden — would defeat iteration measurement); `[Constraint: Bottom-Truncated Boundary I/O]` `<adc-harness-scbench-cons-03>`; `[Implementation: SCBench Plugin Registration]` `<adc-harness-scbench-impl-02>` (in-tree dev; upstream PR deferred to Phase 11).
+- **Validation gate:** `pytest tests/scbench/`
+- **Precondition:** Phases 8 (tracing), 8.5.7 (HarnessManager refine mode), and 8.1 (`BudgetWatcher`/`guarded_invoke`) all green.
+- **Cost ceiling:** $50 expected for ~5-problem comparison; $150 hard cap for full 20-problem sweep (Phase 9b, after 9 green).
 
-### Phase 8.4 — iterate-bench Adapter
-Implements `/Volumes/X10/owl/adc/iterate-bench/swe_bench_adc/adapters/adc_harness_adapter.py` matching the existing `claude_code_adapter.py` interface; wraps the harness with the BudgetWatcher; emits `EvaluationResult` rows. Unit tests use `_ScriptedClient` (no API calls).
-- **Validation gate:** `pytest swe_bench_adc/tests/test_adc_harness_adapter.py`
-- **Cost ceiling:** $0 (no LLM in unit tests)
-
-### Phase 8.5 — Eight-Task Simple Sweep ($20 cap)
-`runners/run_comprehensive_evaluation.py --method adc-harness --tasks simple-only` against the 8 simple tasks. Per-task budget enforced. Per-task `[y/n]` gate disabled (autopilot) but a session-wide budget kill-switch is enabled.
-- **Validation gate:** ≥6 of 8 complete with ProofSuccess; per-task cost ≤ $3; total ≤ $20
-- **Cost ceiling:** $20 (hard session cap), $10 (expected)
-
-### Phase 8.6 — Full 48-Task Comparison Sweep ($100 cap)
-Full head-to-head: `adc-harness` vs `adc-sequential` across all 48 tasks. Gated on Phase 8.5 demonstrating cost stability AND explicit user approval before execution.
-- **Validation gate:** comparison report with cost / success-rate / token-efficiency deltas
-- **Cost ceiling:** $100 (hard session cap), $50 (expected)
-- **Precondition:** Phase 8.5 green AND user approval
-
-### Phase 9 — Cherry-Pick ULL (deferred)
+### Phase 10 — Cherry-Pick ULL (deferred)
 - **Contract:** `adc-library-loader-003.md` (`status: deferred`).
 - **Precondition:** Phases 1–8 green end-to-end on a non-trivial sample; Phase 8 tracing wired so ULL's `MarkerVerifier` can replace the v1 ripgrep `adc_implements_marker_count` in `[Tool: trace_summary] <adc-harness-tracing-tool-03>` (99.2% token reduction).
 - **Scope:** Port `src/adc/library_loader/*` from PR #8 into `src/adc_harness/library_loader/` (namespace move); wire `LibraryVerifier` as a Sandbox-dispatchable `MorphismEvaluator` tool.
 - **Validation gate:** `pytest tests/library_loader/`
 
-### Phase 10 — Cherry-Pick PR #8 Prompt Insights (not a contract)
-Punch-list of role-prompt edits in `roles/`; no new contracts.
-- **Auditor model + Parity-glob discovery:** `roles/auditor.md` — specify Sonnet (Haiku undermatches; produced PR #8's 0%-compliance regressions); add globbing of `**File:**` / `**Implementation Scope:**` paths in Parity sections.
-- **JSON unwrap utility:** `roles/code_generator.md` and `roles/auditor.md` — strip ```` ```json ```` fences before `json.loads`.
-- **Refactorer role:** Port from PR #8 into `roles/refactorer.md` (or merge into `roles/refiner.md`).
+### Phase 11 — Cherry-Pick PR #8 Prompt Insights (not a contract)
+Punch-list of role-prompt edits in `roles/`; no new contracts. **Auditor:** specify Sonnet in `roles/auditor.md` (Haiku undermatches — produced PR #8's 0%-compliance regressions); add globbing of `**File:**` / `**Implementation Scope:**` paths. **JSON unwrap:** `roles/code_generator.md` + `roles/auditor.md` strip ```` ```json ```` fences before `json.loads`. **Refactorer role:** port from PR #8 into `roles/refactorer.md` (or merge into `roles/refiner.md`).
 
 ## What We Are NOT Doing
-- **Not merging PR #8 as-is** — conflicts; bundles features being replaced.
-- **Not porting `sequential_workflow.py`** — typed harness supersedes it; do not copy forward.
-- **Not porting `.qmd` Quarto files** — plain `.md` only after commit `6bd78c3`.
+- **Not merging PR #8 as-is** (conflicts; bundles features being replaced); **not porting `sequential_workflow.py`** (typed harness supersedes it); **not porting `.qmd` Quarto files** (plain `.md` only after commit `6bd78c3`).
 - **Not introducing event hooks, asyncio, or background daemons** in the harness (`<adc-harness-core-constraint-01>`); BudgetWatcher is parent-process only (`<adc-harness-budget-cons-01>`).
-- **Not implementing ULL before harness validated** — Phase 9 gated on Phases 1–8.
+- **Not implementing ULL before harness validated** — Phase 10 gated on Phases 1–9.
