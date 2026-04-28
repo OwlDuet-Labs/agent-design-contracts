@@ -97,12 +97,19 @@ def apply_outcome_to_usage_tracker(
             # SCBench's tracker.step increments by 1 internally; if the
             # harness used multiple LLM turns we add the remainder afterwards.
             extra_steps = max(0, int(summary.turn_count) - 1)
-        case CheckpointFailure(usage=failure_tokens):
-            cost = _partial_cost_from_usage(failure_tokens)
+        case CheckpointFailure(
+            usage=failure_tokens, cost_usd=failure_cost
+        ):
+            # Phase 9a fix #2: prefer the agent-populated cost_usd field
+            # (sourced from trace_summary.total_cost_usd at construction);
+            # fall back to duck-typed extraction only if it's zero.
+            cost = float(failure_cost) or _partial_cost_from_usage(failure_tokens)
             tokens = failure_tokens
             extra_steps = 0
-        case CheckpointBudgetCapped(partial_usage=partial):
-            cost = _partial_cost_from_usage(partial)
+        case CheckpointBudgetCapped(
+            partial_usage=partial, cost_usd=capped_cost
+        ):
+            cost = float(capped_cost) or _partial_cost_from_usage(partial)
             tokens = partial
             extra_steps = 0
 

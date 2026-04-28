@@ -81,3 +81,57 @@ def test_checkpoint_failure_carries_outcome_kind() -> None:
 def test_checkpoint_budget_capped_carries_cap_kind() -> None:
     cb = CheckpointBudgetCapped(cap_kind="cost")
     assert cb.cap_kind == "cost"
+
+
+# ---------------------------------------------------------------------------
+# Phase 9a fix #2 — cost_usd field on failure variants
+# ---------------------------------------------------------------------------
+
+
+def test_failure_carries_cost_usd() -> None:
+    """CheckpointFailure exposes a settable cost_usd field (Phase 9a fix #2)."""
+    cf = CheckpointFailure(cost_usd=0.42)
+    assert cf.cost_usd == 0.42
+
+
+def test_failure_default_cost_usd_is_zero() -> None:
+    """Default cost_usd preserves backward compatibility for existing tests."""
+    cf = CheckpointFailure()
+    assert cf.cost_usd == 0.0
+
+
+def test_budget_capped_carries_cost_usd() -> None:
+    """CheckpointBudgetCapped exposes a settable cost_usd field."""
+    cb = CheckpointBudgetCapped(cost_usd=5.50)
+    assert cb.cost_usd == 5.50
+
+
+def test_budget_capped_default_cost_usd_is_zero() -> None:
+    cb = CheckpointBudgetCapped()
+    assert cb.cost_usd == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Phase 9a fix #3 — trace_summary field on failure variants
+# ---------------------------------------------------------------------------
+
+
+def test_failure_carries_trace_summary() -> None:
+    """CheckpointFailure exposes trace_summary so summary.json can populate metrics."""
+    summary = TraceSummary(
+        run_id="r1", contract_id="c1", outcome="type_mismatch",
+        total_cost_usd=0.10, total_input_tokens=200, turn_count=3,
+    )
+    cf = CheckpointFailure(trace_summary=summary)
+    assert cf.trace_summary.total_cost_usd == 0.10
+    assert cf.trace_summary.turn_count == 3
+
+
+def test_budget_capped_carries_trace_summary() -> None:
+    summary = TraceSummary(
+        run_id="r1", contract_id="c1", outcome="budget_capped",
+        total_cost_usd=5.50, total_input_tokens=10000, turn_count=12,
+    )
+    cb = CheckpointBudgetCapped(trace_summary=summary)
+    assert cb.trace_summary.total_cost_usd == 5.50
+    assert cb.trace_summary.turn_count == 12

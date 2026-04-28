@@ -152,6 +152,70 @@ def test_apply_outcome_match_is_exhaustive_via_runtime() -> None:
     assert tracker.steps == 3
 
 
+# ---------------------------------------------------------------------------
+# Phase 9a fix #2 — apply_outcome_to_usage_tracker prefers outcome.cost_usd
+# ---------------------------------------------------------------------------
+
+
+def test_failure_outcome_uses_cost_usd_field() -> None:
+    """The agent-populated cost_usd is preferred over duck-typed extraction.
+
+    Phase 9a fix #2: ``CheckpointFailure.cost_usd`` is the source of truth
+    for failed-checkpoint spend; the SCBench-side ``TokenUsage`` shape
+    carries no cost field.
+    """
+    tracker = _ShimUsageTracker()
+    failure_tokens = _ShimTokenUsage(input=80, output=40)
+    outcome = CheckpointFailure(
+        checkpoint_id="ckpt-001",
+        harness_outcome_kind="escalation",
+        usage=failure_tokens,
+        cost_usd=0.123,
+    )
+    apply_outcome_to_usage_tracker(tracker, outcome)
+    assert tracker.cost == 0.123
+    assert tracker.steps == 1
+
+
+def test_budget_capped_outcome_uses_cost_usd_field() -> None:
+    """Same fix on the BudgetCapped variant."""
+    tracker = _ShimUsageTracker()
+    partial = _ShimTokenUsage(input=300, output=150)
+    outcome = CheckpointBudgetCapped(
+        checkpoint_id="ckpt-001",
+        cap_kind="cost",
+        partial_usage=partial,
+        cost_usd=4.99,
+    )
+    apply_outcome_to_usage_tracker(tracker, outcome)
+    assert tracker.cost == 4.99
+    assert tracker.steps == 1
+
+
+def test_failure_falls_back_to_duck_typed_when_cost_usd_zero() -> None:
+    """When cost_usd defaults to 0, fall back to duck-typed .cost_usd extraction.
+
+    Defensive belt-and-suspenders: a caller that constructs a
+    ``CheckpointFailure`` without setting ``cost_usd`` (e.g. legacy code
+    path) but supplies a usage object that exposes its own ``.cost_usd``
+    still records the cost.
+    """
+
+    @dataclass
+    class _UsageWithCost:
+        input: int = 30
+        output: int = 10
+        cache_read: int = 0
+        cache_write: int = 0
+        reasoning: int = 0
+        cost_usd: float = 0.075
+
+    tracker = _ShimUsageTracker()
+    outcome = CheckpointFailure(usage=_UsageWithCost(), cost_usd=0.0)
+    apply_outcome_to_usage_tracker(tracker, outcome)
+    assert tracker.cost == 0.075
+
+
 def test_token_usage_returns_shim_when_scbench_absent() -> None:
     """Under adc-labs's venv, make_token_usage returns a _ShimTokenUsage."""
     summary = _make_summary()

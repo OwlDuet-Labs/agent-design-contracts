@@ -51,6 +51,7 @@ class _FakeGuarded:
         *,
         run_id: str = "",
         python_executable=None,
+        cwd=None,
     ):
         # Materialize the trace JSONL the agent expects.
         trace_dir.mkdir(parents=True, exist_ok=True)
@@ -135,6 +136,109 @@ def test_setup_resolves_session_working_dir(fake_session: FakeSession) -> None:
     agent.setup(fake_session)
     assert agent._workspace_path == fake_session.working_dir.resolve()
     assert agent._trace_dir.exists()
+
+
+def test_setup_initializes_git_repo_when_workspace_lacks_one(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Phase 9a fix #5: setup() ensures the workspace is a git repo with HEAD.
+
+    SCBench provides bare temp dirs; the harness's Workspace
+    snapshot/rollback needs ``git rev-parse HEAD``. Without this fix the
+    worker subprocess crashes immediately with ``not a git repository``.
+    """
+    from .conftest import FakeSession
+
+    workspace = tmp_path / "bare"
+    workspace.mkdir()
+    # No git init done.
+    session = FakeSession(working_dir=workspace)
+    agent = _build_agent()
+    agent.setup(session)
+    assert (workspace / ".git").exists()
+    # Verify HEAD resolves to a commit.
+    import subprocess as _sp
+    result = _sp.run(
+        ["git", "rev-parse", "--verify", "HEAD"],
+        cwd=str(workspace), capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0
+    assert result.stdout.strip()  # non-empty SHA
+
+
+def test_setup_does_not_reinitialize_existing_git_repo(
+    workspace_with_seed_repo: pathlib.Path,
+) -> None:
+    """If the workspace is already a git repo, setup does NOT git-init again.
+
+    Phase 9a fix #6 may add a .gitignore commit on top — this is intentional
+    to protect .adc/ from `git clean -fd`. The original HEAD must remain
+    reachable in history; we don't re-init.
+    """
+    from .conftest import FakeSession
+
+    import subprocess as _sp
+    head_before = _sp.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=str(workspace_with_seed_repo), capture_output=True, text=True, check=True,
+    ).stdout.strip()
+
+    session = FakeSession(working_dir=workspace_with_seed_repo)
+    agent = _build_agent()
+    agent.setup(session)
+
+    # The original commit must still be in history (no re-init).
+    log = _sp.run(
+        ["git", "log", "--format=%H"],
+        cwd=str(workspace_with_seed_repo), capture_output=True, text=True, check=True,
+    ).stdout.strip().splitlines()
+    assert head_before in log, "setup() should preserve the existing commit in history"
+
+
+def test_setup_adds_adc_to_gitignore(tmp_path: pathlib.Path) -> None:
+    """Phase 9a fix #6: setup adds .adc/ to .gitignore so `git clean -fd` skips it.
+
+    Without this, the harness's WorkspaceManager.rollback() runs git clean -fd
+    which destroys our trace.jsonl + contract.yaml metadata BEFORE
+    save_artifacts can copy them out.
+    """
+    from .conftest import FakeSession
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    session = FakeSession(working_dir=workspace)
+    agent = _build_agent()
+    agent.setup(session)
+
+    gitignore = workspace / ".gitignore"
+    assert gitignore.exists()
+    body = gitignore.read_text()
+    assert ".adc/" in body
+
+
+def test_setup_idempotent_for_gitignore_when_adc_already_listed(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Re-running setup() doesn't append .adc/ twice if it's already present."""
+    from .conftest import FakeSession
+    import subprocess as _sp
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _sp.run(["git", "init", "-q", "-b", "main"], cwd=str(workspace), check=True)
+    _sp.run(["git", "config", "user.email", "x@x"], cwd=str(workspace), check=True)
+    _sp.run(["git", "config", "user.name", "x"], cwd=str(workspace), check=True)
+    (workspace / ".gitignore").write_text(".adc/\n")
+    _sp.run(["git", "add", ".gitignore"], cwd=str(workspace), check=True)
+    _sp.run(["git", "commit", "-q", "-m", "init"], cwd=str(workspace), check=True)
+
+    session = FakeSession(working_dir=workspace)
+    agent = _build_agent()
+    agent.setup(session)
+
+    body = (workspace / ".gitignore").read_text()
+    # ".adc/" appears exactly once
+    assert body.count(".adc/") == 1
 
 
 def test_setup_raises_when_session_lacks_working_dir() -> None:
@@ -322,10 +426,10 @@ def test_workspace_persists_across_checkpoints(
         trace_lines=_trace_lines_with_usage(turns=1),
     )
 
-    def fake_with_side_effect(contract_path, cap, trace_dir, *, run_id="", python_executable=None):
+    def fake_with_side_effect(contract_path, cap, trace_dir, *, run_id="", python_executable=None, cwd=None):
         # Write a file representing the harness's work on this checkpoint.
         (workspace / "calc.py").write_text("def add(a, b): return a + b\n")
-        return fake(contract_path, cap, trace_dir, run_id=run_id, python_executable=python_executable)
+        return fake(contract_path, cap, trace_dir, run_id=run_id, python_executable=python_executable, cwd=cwd)
 
     monkeypatch.setattr("src.adc_harness.scbench.agent.guarded_invoke", fake_with_side_effect)
     agent = _build_agent()

@@ -282,3 +282,100 @@ def test_guarded_invoke_propagates_parent_path_to_subprocess(
         f"parent PATH sentinel {sentinel!r} did not reach harness subprocess; "
         f"saw PATH={seen!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Phase 9a fix #4 — cwd kwarg pins the worker's working directory
+# ---------------------------------------------------------------------------
+
+
+def test_guarded_invoke_runs_subprocess_in_provided_cwd(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Phase 9a fix #4: cwd kwarg pins the spawned worker's working directory.
+
+    Discovered mid-Stage-2 of Phase 9b: without an explicit cwd, the worker
+    inherited the SCBench launcher's cwd (the slop-code monorepo), so the
+    baseline gate's ``find . -type f`` saw thousands of unrelated files and
+    the thrashing detector fired before any implementation.
+    """
+    contract_path = tmp_path / "contract.yaml"
+    contract_path.write_text("intent: stub\nglobal_rules: []\nsequence: []\n")
+    trace_dir = tmp_path / "trace"
+    seen_cwd_file = tmp_path / "seen_cwd.txt"
+    workspace = tmp_path / "expected_workspace"
+    workspace.mkdir()
+
+    script = (
+        "import json, os, pathlib, sys\n"
+        f"pathlib.Path(r'{seen_cwd_file}').write_text(os.getcwd())\n"
+        f"trace_dir = pathlib.Path(r'{trace_dir}')\n"
+        "trace_dir.mkdir(parents=True, exist_ok=True)\n"
+        "run_id = os.environ['ADC_HARNESS_RUN_ID']\n"
+        "trace_path = trace_dir / f'run-{run_id}.jsonl'\n"
+        "trace_path.write_text(json.dumps({'event_type': 'llm_usage', 'cost_usd': 0.0}) + '\\n')\n"
+        "envelope = {'status': 'complete', 'final_sha': 'abc',\n"
+        "    'results': [{'variant': 'ProofSuccess', 'git_sha': 'abc', 'step_id': '01', 'summary': 'ok'}]}\n"
+        "sys.stdout.write(json.dumps(envelope) + '\\n')\n"
+        "sys.exit(0)\n"
+    )
+    _patch_popen_to_run_script(monkeypatch, script)
+
+    cap = BudgetCap(
+        max_cost_usd=1.0, max_wall_seconds=10, poll_interval_s=0.1,
+        startup_grace_s=2.0,
+    )
+    guarded_invoke(
+        contract_path=contract_path,
+        cap=cap,
+        trace_dir=trace_dir,
+        run_id="cwd-test",
+        cwd=workspace,
+    )
+
+    seen_cwd = seen_cwd_file.read_text().strip()
+    # On macOS, /var/folders → /private/var/folders (symlink resolution).
+    # Compare via realpath to be portable.
+    assert pathlib.Path(seen_cwd).resolve() == workspace.resolve(), (
+        f"worker subprocess ran in {seen_cwd!r}, expected {str(workspace)!r}"
+    )
+
+
+def test_guarded_invoke_inherits_caller_cwd_when_cwd_omitted(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When cwd is omitted, the worker inherits the caller's cwd (legacy default)."""
+    contract_path = tmp_path / "contract.yaml"
+    contract_path.write_text("intent: stub\nglobal_rules: []\nsequence: []\n")
+    trace_dir = tmp_path / "trace"
+    seen_cwd_file = tmp_path / "seen_cwd.txt"
+
+    script = (
+        "import json, os, pathlib, sys\n"
+        f"pathlib.Path(r'{seen_cwd_file}').write_text(os.getcwd())\n"
+        f"trace_dir = pathlib.Path(r'{trace_dir}')\n"
+        "trace_dir.mkdir(parents=True, exist_ok=True)\n"
+        "run_id = os.environ['ADC_HARNESS_RUN_ID']\n"
+        "trace_path = trace_dir / f'run-{run_id}.jsonl'\n"
+        "trace_path.write_text(json.dumps({'event_type': 'llm_usage', 'cost_usd': 0.0}) + '\\n')\n"
+        "envelope = {'status': 'complete', 'final_sha': 'abc',\n"
+        "    'results': [{'variant': 'ProofSuccess', 'git_sha': 'abc', 'step_id': '01', 'summary': 'ok'}]}\n"
+        "sys.stdout.write(json.dumps(envelope) + '\\n')\n"
+        "sys.exit(0)\n"
+    )
+    _patch_popen_to_run_script(monkeypatch, script)
+
+    cap = BudgetCap(
+        max_cost_usd=1.0, max_wall_seconds=10, poll_interval_s=0.1,
+        startup_grace_s=2.0,
+    )
+    guarded_invoke(
+        contract_path=contract_path,
+        cap=cap,
+        trace_dir=trace_dir,
+        run_id="cwd-default-test",
+        # cwd omitted → inherit caller cwd
+    )
+
+    seen_cwd = seen_cwd_file.read_text().strip()
+    assert pathlib.Path(seen_cwd).resolve() == pathlib.Path.cwd().resolve()

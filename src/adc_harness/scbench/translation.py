@@ -9,11 +9,15 @@ ready for ``invoke_adc_compiler`` / ``guarded_invoke``.
 
 Step layout (from contract <adc-harness-scbench-algo-01>):
 
-- Step 0 — ``00_baseline_preservation_gate`` (always): cheap-tier read-only
-  verifier that asserts the workspace's existing tests still pass.
-  ``expected_outputs`` enumerates every ``*.py`` path in the workspace at
-  translation time so the Phase 8.5.8c pre-turn shortcut resolves
-  ``ProofSuccess`` in zero LLM turns when nothing's broken.
+- Step 0 — ``00_baseline_preservation_gate`` (conditional, Phase 9a fix):
+  cheap-tier read-only verifier that asserts the workspace's existing tests
+  still pass. ``expected_outputs`` enumerates every ``*.py`` path in the
+  workspace at translation time so the Phase 8.5.8c pre-turn shortcut
+  resolves ``ProofSuccess`` in zero LLM turns when nothing's broken. The
+  gate is OMITTED when the workspace contains no ``*.py`` files at
+  translation time (the common SCBench checkpoint-1 case): there is
+  nothing to preserve, and the LLM would otherwise burn turns exploring
+  the empty workspace until thrashing breaker fires.
 - Step 1 — ``01_implement_checkpoint`` (always): Sonnet-tier full LLM loop
   carrying the checkpoint task. Description bottom-truncated to 2000 chars.
 - Step 2 — ``02_edge_cases`` (conditional): emitted only if the task spec
@@ -166,10 +170,16 @@ def translate_checkpoint_to_contract(
 
     existing_py = _enumerate_existing_py_files(workspace)
 
-    steps: list[SequenceStep] = [
-        _build_baseline_step(existing_py, checkpoint_index, last_outcome_note),
-        _build_implement_step(task),
-    ]
+    # Phase 9a fix #1: skip the baseline gate when the workspace has no
+    # Python files yet (the common SCBench checkpoint-1 case). With no files
+    # to verify, the gate's pre-turn shortcut still fires ProofSuccess but
+    # only after spawning the worker; worse, the LLM was observed exploring
+    # the empty workspace via ls/cat for ≥3 turns until the thrashing
+    # detector escalated. Skipping the step entirely removes that surface.
+    steps: list[SequenceStep] = []
+    if existing_py:
+        steps.append(_build_baseline_step(existing_py, checkpoint_index, last_outcome_note))
+    steps.append(_build_implement_step(task))
     if _TEST_DELTA_TOKEN in task:
         steps.append(_build_edge_cases_step())
 

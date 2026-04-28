@@ -19,6 +19,7 @@ filesystem (this is the most common adapter bug-class; see
 from __future__ import annotations
 
 import pathlib
+import subprocess
 from typing import Any
 
 from ..budget import BudgetCap, guarded_invoke
@@ -161,11 +162,80 @@ class AdcHarnessAgent(Agent):  # type: ignore[misc,valid-type]
         self._workspace_path = pathlib.Path(working_dir).resolve()
         self._adc_dir = self._workspace_path / ".adc"
         self._trace_dir = self._adc_dir / "trace"
+        # Phase 9a fix #5 (mid-Stage 2 discovery): the harness's Workspace
+        # snapshot/rollback machinery needs a git repo at the workspace
+        # root. SCBench provides a tempfile.TemporaryDirectory with no git
+        # init, so we initialize one here on first setup. Subsequent
+        # checkpoints reuse the existing repo (workspace persists across
+        # checkpoints per <adc-harness-scbench-cons-02>).
+        self._ensure_git_repo(self._workspace_path)
+        # Phase 9a fix #6 (mid-Stage 2 discovery): WorkspaceManager.rollback()
+        # runs `git clean -fd` which wipes ALL untracked files, including
+        # our own .adc/ metadata directory. Without protecting it, the
+        # contract.yaml and trace.jsonl we wrote get destroyed before
+        # save_artifacts can copy them to SCBench's output dir. Solution:
+        # add .adc/ to .gitignore so `git clean -fd` skips it.
+        gitignore = self._workspace_path / ".gitignore"
+        existing = gitignore.read_text() if gitignore.exists() else ""
+        if "/.adc/" not in existing and ".adc/" not in existing:
+            new_content = existing + ("\n" if existing and not existing.endswith("\n") else "") + ".adc/\n"
+            gitignore.write_text(new_content)
+            # Stage + commit the .gitignore so it persists across rollbacks too.
+            subprocess.run(
+                ["git", "add", ".gitignore"],
+                cwd=str(self._workspace_path), check=True, capture_output=True,
+            )
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "adc-harness: ignore .adc/"],
+                cwd=str(self._workspace_path), check=True, capture_output=True,
+            )
         self._adc_dir.mkdir(parents=True, exist_ok=True)
         self._trace_dir.mkdir(parents=True, exist_ok=True)
         self._checkpoint_index = 0
         self._last_outcome = None
         self._last_outcome_note = ""
+
+    @staticmethod
+    def _ensure_git_repo(workspace: pathlib.Path) -> None:
+        """Init a git repo + initial commit at ``workspace`` if absent.
+
+        Idempotent: a workspace with an existing ``.git`` directory and at
+        least one commit is left untouched. A newly-initialized repo gets a
+        zero-content `.adc/_init` placeholder so ``git commit`` has
+        something to land on.
+        """
+        if (workspace / ".git").exists():
+            # Verify there is at least one commit; otherwise create one.
+            head = subprocess.run(
+                ["git", "rev-parse", "--verify", "HEAD"],
+                cwd=str(workspace),
+                capture_output=True,
+                text=True,
+            )
+            if head.returncode == 0 and head.stdout.strip():
+                return
+        else:
+            subprocess.run(
+                ["git", "init", "-q", "-b", "main"],
+                cwd=str(workspace),
+                check=True,
+                capture_output=True,
+            )
+        # Configure local identity so `git commit` works in detached / CI
+        # environments without global config.
+        subprocess.run(
+            ["git", "config", "user.email", "adc-harness@scbench.local"],
+            cwd=str(workspace), check=True, capture_output=True,
+        )
+        subprocess.run(
+            ["git", "config", "user.name", "adc-harness"],
+            cwd=str(workspace), check=True, capture_output=True,
+        )
+        # Empty initial commit so HEAD resolves.
+        subprocess.run(
+            ["git", "commit", "--allow-empty", "-q", "-m", "adc-harness initial"],
+            cwd=str(workspace), check=True, capture_output=True,
+        )
 
     def run(self, task: str) -> None:
         """Per-checkpoint: translate task → contract → guarded invoke → outcome.
@@ -200,6 +270,11 @@ class AdcHarnessAgent(Agent):  # type: ignore[misc,valid-type]
             cap=cap,
             trace_dir=self._trace_dir,
             run_id=checkpoint_id,
+            # Phase 9a fix #4: pin worker cwd to the SCBench-owned workspace.
+            # Without this the worker inherits the SCBench launcher's cwd
+            # (the slop-code repo) and the baseline gate floods the LLM with
+            # thousands of unrelated files.
+            cwd=self._workspace_path,
         )
 
         outcome = self._map_manager_result_to_outcome(
@@ -290,6 +365,8 @@ class AdcHarnessAgent(Agent):  # type: ignore[misc,valid-type]
                     harness_outcome_kind="type_mismatch",
                     trace_path=self._trace_dir / f"run-{checkpoint_id}.jsonl",
                     usage=trace_summary_to_token_usage(summary),
+                    cost_usd=float(summary.total_cost_usd),
+                    trace_summary=summary,
                 )
             case Escalation():
                 summary = self._summarize_run(checkpoint_id)
@@ -298,6 +375,8 @@ class AdcHarnessAgent(Agent):  # type: ignore[misc,valid-type]
                     harness_outcome_kind="escalation",
                     trace_path=self._trace_dir / f"run-{checkpoint_id}.jsonl",
                     usage=trace_summary_to_token_usage(summary),
+                    cost_usd=float(summary.total_cost_usd),
+                    trace_summary=summary,
                 )
             case CompilerPanic():
                 triggered = bool(getattr(budget_report, "triggered", False))
@@ -309,6 +388,8 @@ class AdcHarnessAgent(Agent):  # type: ignore[misc,valid-type]
                         checkpoint_id=checkpoint_id,
                         cap_kind=cap_kind,
                         partial_usage=trace_summary_to_token_usage(summary),
+                        cost_usd=float(summary.total_cost_usd),
+                        trace_summary=summary,
                     )
                 summary = self._summarize_run(checkpoint_id)
                 return CheckpointFailure(
@@ -316,6 +397,8 @@ class AdcHarnessAgent(Agent):  # type: ignore[misc,valid-type]
                     harness_outcome_kind="compiler_panic",
                     trace_path=self._trace_dir / f"run-{checkpoint_id}.jsonl",
                     usage=trace_summary_to_token_usage(summary),
+                    cost_usd=float(summary.total_cost_usd),
+                    trace_summary=summary,
                 )
 
     @staticmethod

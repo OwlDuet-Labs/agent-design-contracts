@@ -92,6 +92,25 @@ def _summary_payload_for_outcome(
     if last_outcome is None:
         return base
 
+    # Phase 9a fix #3: populate the metrics block from trace_summary for
+    # ALL three variants — Failure and BudgetCapped used to leave it as
+    # the placeholder zero block, dropping cost / token data from SCBench's
+    # evaluation report on every failed checkpoint.
+    def _metrics_from_summary(summary: Any) -> dict[str, Any]:
+        return {
+            "total_cost_usd": float(summary.total_cost_usd),
+            "total_input_tokens": int(summary.total_input_tokens),
+            "total_output_tokens": int(summary.total_output_tokens),
+            "total_cache_read_tokens": int(summary.total_cache_read_tokens),
+            "total_cache_write_tokens": int(summary.total_cache_write_tokens),
+            "block_count": int(summary.block_count),
+            "turn_count": int(summary.turn_count),
+            "tool_call_count": int(summary.tool_call_count),
+            "rollback_count": int(summary.rollback_count),
+            "thrashing_event_count": int(summary.thrashing_event_count),
+            "models_used": list(summary.models_used),
+        }
+
     match last_outcome:
         case CheckpointSuccess(
             harness_proof_sha=sha, trace_summary=summary
@@ -99,26 +118,16 @@ def _summary_payload_for_outcome(
             base["outcome_variant"] = "CheckpointSuccess"
             base["harness_outcome_kind"] = "proof_success"
             base["harness_proof_sha"] = sha
-            base["metrics"] = {
-                "total_cost_usd": float(summary.total_cost_usd),
-                "total_input_tokens": int(summary.total_input_tokens),
-                "total_output_tokens": int(summary.total_output_tokens),
-                "total_cache_read_tokens": int(summary.total_cache_read_tokens),
-                "total_cache_write_tokens": int(summary.total_cache_write_tokens),
-                "block_count": int(summary.block_count),
-                "turn_count": int(summary.turn_count),
-                "tool_call_count": int(summary.tool_call_count),
-                "rollback_count": int(summary.rollback_count),
-                "thrashing_event_count": int(summary.thrashing_event_count),
-                "models_used": list(summary.models_used),
-            }
-        case CheckpointFailure(harness_outcome_kind=kind):
+            base["metrics"] = _metrics_from_summary(summary)
+        case CheckpointFailure(harness_outcome_kind=kind, trace_summary=summary):
             base["outcome_variant"] = "CheckpointFailure"
             base["harness_outcome_kind"] = kind
-        case CheckpointBudgetCapped(cap_kind=cap_kind):
+            base["metrics"] = _metrics_from_summary(summary)
+        case CheckpointBudgetCapped(cap_kind=cap_kind, trace_summary=summary):
             base["outcome_variant"] = "CheckpointBudgetCapped"
             base["harness_outcome_kind"] = "budget_capped"
             base["cap_kind"] = cap_kind
+            base["metrics"] = _metrics_from_summary(summary)
 
     return base
 

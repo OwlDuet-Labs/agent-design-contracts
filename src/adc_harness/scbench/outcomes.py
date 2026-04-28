@@ -52,12 +52,26 @@ class CheckpointFailure:
 
     ``harness_outcome_kind`` is one of ``"type_mismatch"``, ``"escalation"``,
     ``"compiler_panic"``.
+
+    Phase 9a fixes #2 + #3 added two fields:
+
+    - ``cost_usd``: explicit accumulated spend at failure time. Populated by
+      the agent from ``trace_summary.total_cost_usd`` because SCBench-side
+      ``TokenUsage`` shapes carry no cost field. The usage-tracker bridge
+      prefers this over duck-typed ``getattr(usage, "cost_usd", 0.0)``.
+    - ``trace_summary``: full Phase 8 ``TraceSummary`` so the
+      ``summary.json`` boundary artifact can populate the same metrics
+      block as Success — failed checkpoints used to report empty metrics,
+      silently dropping per-checkpoint token / cost data from SCBench's
+      evaluation report.
     """
 
     checkpoint_id: str = ""
     harness_outcome_kind: str = ""
     trace_path: pathlib.Path = field(default_factory=lambda: pathlib.Path("."))
     usage: TokenUsageLike = field(default_factory=_empty_token_usage)
+    cost_usd: float = 0.0
+    trace_summary: TraceSummary = field(default_factory=TraceSummary)
 
 
 # ADC-IMPLEMENTS: adc-harness-scbench-dm-02
@@ -67,11 +81,16 @@ class CheckpointBudgetCapped:
 
     Surfaces a clean failure signal SCBench can distinguish from a typed
     harness failure. ``cap_kind`` is ``"cost"`` or ``"wall"``.
+
+    Phase 9a fixes #2 + #3 added ``cost_usd`` and ``trace_summary`` for
+    the same reasons documented on ``CheckpointFailure``.
     """
 
     checkpoint_id: str = ""
     cap_kind: str = ""
     partial_usage: TokenUsageLike = field(default_factory=_empty_token_usage)
+    cost_usd: float = 0.0
+    trace_summary: TraceSummary = field(default_factory=TraceSummary)
 
 
 CheckpointOutcome = Union[CheckpointSuccess, CheckpointFailure, CheckpointBudgetCapped]

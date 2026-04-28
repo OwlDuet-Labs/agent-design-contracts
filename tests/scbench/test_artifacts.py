@@ -213,6 +213,102 @@ def test_numeric_fields_not_truncated(tmp_path: pathlib.Path) -> None:
     assert out["metrics"]["models_used"] == ["m1", "m2", "m3"]
 
 
+# ---------------------------------------------------------------------------
+# Phase 9a fix #3 — metrics block populated for ALL three variants
+# ---------------------------------------------------------------------------
+
+
+def _summary_with_metrics() -> TraceSummary:
+    return TraceSummary(
+        run_id="r1",
+        contract_id="c1",
+        outcome="failed",
+        total_cost_usd=0.18,
+        total_input_tokens=2500,
+        total_output_tokens=400,
+        total_cache_read_tokens=900,
+        total_cache_write_tokens=120,
+        block_count=3,
+        turn_count=4,
+        tool_call_count=7,
+        rollback_count=1,
+        thrashing_event_count=1,
+        models_used=("claude-sonnet-4-6",),
+    )
+
+
+import pytest
+
+
+@pytest.mark.parametrize(
+    "outcome_factory,expected_variant",
+    [
+        (
+            lambda s: CheckpointSuccess(
+                checkpoint_id="ckpt-1",
+                harness_proof_sha="abc",
+                trace_summary=s,
+            ),
+            "CheckpointSuccess",
+        ),
+        (
+            lambda s: CheckpointFailure(
+                checkpoint_id="ckpt-1",
+                harness_outcome_kind="escalation",
+                trace_summary=s,
+                cost_usd=0.18,
+            ),
+            "CheckpointFailure",
+        ),
+        (
+            lambda s: CheckpointBudgetCapped(
+                checkpoint_id="ckpt-1",
+                cap_kind="cost",
+                trace_summary=s,
+                cost_usd=0.18,
+            ),
+            "CheckpointBudgetCapped",
+        ),
+    ],
+    ids=["success", "failure", "budget_capped"],
+)
+def test_summary_payload_includes_metrics_for_all_outcomes(
+    tmp_path: pathlib.Path,
+    outcome_factory,
+    expected_variant: str,
+) -> None:
+    """Phase 9a fix #3: every outcome variant populates the metrics block.
+
+    Pre-fix, only ``CheckpointSuccess`` populated metrics; failure and
+    budget-capped variants left the placeholder zero block, dropping
+    per-checkpoint cost / token data from SCBench's evaluation report.
+    """
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    artifacts = tmp_path / "art"
+    _seed_workspace_with_trace(workspace, "ckpt-1", "")
+    _seed_workspace_with_contract(workspace, "ckpt-1", "intent: x\n")
+
+    summary = _summary_with_metrics()
+    outcome = outcome_factory(summary)
+    serialize_boundary_artifacts(
+        artifacts_path=artifacts,
+        workspace=workspace,
+        checkpoint_id="ckpt-1",
+        last_outcome=outcome,
+    )
+    payload = json.loads((artifacts / "summary.json").read_text())
+    assert payload["outcome_variant"] == expected_variant
+    metrics = payload["metrics"]
+    # All variants now carry the full metrics block sourced from trace_summary.
+    assert metrics["total_cost_usd"] == 0.18
+    assert metrics["total_input_tokens"] == 2500
+    assert metrics["total_output_tokens"] == 400
+    assert metrics["block_count"] == 3
+    assert metrics["turn_count"] == 4
+    assert metrics["models_used"] == ["claude-sonnet-4-6"]
+
+
 def test_summary_json_is_idempotent_overwrites(tmp_path: pathlib.Path) -> None:
     workspace = tmp_path / "ws"
     workspace.mkdir()

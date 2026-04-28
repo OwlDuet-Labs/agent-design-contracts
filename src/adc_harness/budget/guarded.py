@@ -87,6 +87,7 @@ def guarded_invoke(
     *,
     run_id: str = "",
     python_executable: str | None = None,
+    cwd: pathlib.Path | None = None,
 ) -> tuple[ManagerComputationResult, BudgetReport]:
     """Run the harness as a subprocess with a budget watcher attached.
 
@@ -97,6 +98,14 @@ def guarded_invoke(
     On budget breach (cost / wall / trace-unreadable), ``result`` is a
     ``CompilerPanic`` with a sentinel negative exit code; ``report.triggered``
     is ``True``.
+
+    Phase 9a fix #4 (discovered mid-Stage 2): the optional ``cwd`` parameter
+    is the working directory the worker subprocess runs in. When None (the
+    test default), the worker inherits the caller's cwd. When SCBench drives
+    us, ``cwd`` MUST be ``session.working_dir`` — otherwise the worker sees
+    the entire SCBench monorepo as its workspace, the baseline gate floods
+    the LLM with thousands of unrelated files, and the thrashing detector
+    fires before any actual implementation happens.
     """
     contract_path = pathlib.Path(contract_path)
     trace_dir = pathlib.Path(trace_dir)
@@ -122,6 +131,7 @@ def guarded_invoke(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=env,
+        cwd=str(cwd) if cwd is not None else None,
     )
 
     watcher = BudgetWatcher(trace_path=trace_path, cap=cap)
