@@ -1,14 +1,27 @@
 ---
 contract_id: "adc-library-loader-003"
-title: "Universal Library Loader (ULL) — Cross-Language Library Verification (Deferred)"
+title: "Universal Library Loader (ULL) — Cross-Language Library Verification"
 author: "OwlDuet-Labs"
-status: "deferred"
-version: 1.0
+status: "implemented"
+version: 1.1
 created_date: "2026-04-25"
-last_updated: "2026-04-25"
+last_updated: "2026-07-02"
 ---
 
-> **DEFERRED IMPLEMENTATION:** This contract MUST NOT be implemented until contracts `adc-harness-core-001.md` and `adc-harness-runtime-002.md` are complete and end-to-end validated against their `success_command` gates. ULL is a cherry-pick of orthogonal infrastructure from PR #8 (`OwlDuet-Labs/agent-design-contracts#8`, which we are NOT merging) — the harness is the prerequisite, not a co-deliverable.
+> **IMPLEMENTED (Phase 10, 2026-07-02):** ULL is now implemented at
+> `src/adc_harness/library_loader/` with tests at `tests/library_loader/`.
+> The Phases 1–8 precondition (harness green) is met on `feat/harness`. This
+> was a cherry-pick of orthogonal infrastructure from PR #8
+> (`OwlDuet-Labs/agent-design-contracts#8`, which we are NOT merging),
+> re-implemented to this contract's ADT shapes (contract wins over PR #8 code
+> where they diverged). See the Changelog at the end of this file.
+>
+> _Historical (v1.0) deferral note, retained for the record:_ "This contract
+> MUST NOT be implemented until contracts `adc-harness-core-001.md` and
+> `adc-harness-runtime-002.md` are complete and end-to-end validated against
+> their `success_command` gates. ULL is a cherry-pick of orthogonal
+> infrastructure from PR #8 — the harness is the prerequisite, not a
+> co-deliverable."
 
 ### [Rationale: Library Loader Rationale] <adc-library-loader-rationale-01>
 The Universal Library Loader (ULL) is a cross-language library verification utility that determines, for a given source path or library reference: (a) what language the library is written in, (b) which bridge strategy can call into it from Python, and (c) whether its actual implementation matches the interface declared in an ADC contract's Parity sections.
@@ -279,3 +292,85 @@ pytest tests/library_loader/test_verifier.py
 **Parity:**
 - **Implementation Scope:** `src/adc_harness/library_loader/verifier.py`
 - **Tests:** `tests/library_loader/test_verifier.py`
+
+---
+
+## Changelog
+
+_Append-only. Newest entries at the bottom._
+
+### v1.1 — 2026-07-02 — Phase 10 implementation (deferred → implemented)
+Ported the Universal Library Loader from the dead PR #8
+(`origin/feat/agent-caching:src/adc/library_loader/`) into
+`src/adc_harness/library_loader/` and implemented it **to this contract** (the
+contract won over the PR #8 code wherever they diverged). Status flipped
+`deferred → implemented`; version `1.0 → 1.1`.
+
+**Two verified PR #8 defects fixed during the port:**
+1. **PEP-604 min-Python break.** PR #8's `__init__.py` used `str | Path` in a
+   signature evaluated at import time, raising `TypeError` on Python 3.9 (the
+   harness's declared minimum). Fixed by adding `from __future__ import
+   annotations` to every module and avoiding PEP-604 in runtime positions. ULL
+   now imports on 3.9.6 and 3.12+.
+2. **Undeclared `msgpack` dependency.** PR #8's `rpc_bridge.py` hard-imported
+   `msgpack` (absent from `pyproject.toml`), which in a clean env silently set
+   `HAS_RPC=False` and degraded Dart to the CLI bridge — the root cause of the
+   8 failing `test_dart_rpc.py` tests. Fixed by (a) declaring `msgpack` in a new
+   `[rpc]` optional-extra (core stays lean), (b) deferring the `msgpack` import
+   to call time so the package imports cleanly without it, and (c) making the
+   fallback **observable** — a stdlib `logging` WARNING fires when RPC is
+   unavailable instead of silent degradation.
+
+**Contract-vs-PR#8 ADT reconciliations (contract authoritative):**
+- `LanguageType` uses `NODE` (not PR#8's `NODEJS`), drops `CPP`; `UNKNOWN`
+  sentinel replaces `Optional`.
+- `BridgeType` = `DIRECT_IMPORT` / `RPC_SUBPROCESS` / `CLI_FALLBACK` / `NONE`
+  (contract names), replacing PR#8's `PYTHON_DIRECT` / `RPC` / etc.
+- `LibraryMetadata` and `VerificationResult` are **frozen** dataclasses with all
+  fields defaulted (PR#8 had mutable dataclasses); `compliance_score` is an
+  explicit formula field, not a property mixing signature logic.
+- `detect_language(path) -> LanguageType` is now total (returns `UNKNOWN` on an
+  empty/unrecognized/missing tree; never raises) and adds the contract's
+  extension-census fallback below the metadata-file priority.
+- `MarkerVerifier.scan(path) -> tuple[str, ...]`, `ContractExtractor.extract ->
+  ContractExpectations`, and each bridge's `introspect(metadata) -> tuple[str,
+  ...]` all match the contract's declared interfaces.
+
+**Harness-convention adaptations:**
+- **ripgrep fallback.** `MarkerVerifier.scan` prefers `rg` (routed through
+  `SandboxedEnvironment`) but falls back to a pure-stdlib `os.walk` + `re` scan
+  when `rg` is absent from the sandbox — degrade, don't hard-fail.
+- **Marker regex.** Relaxed to make `<...>` angle brackets optional, matching
+  the harness's canonical convention (`block_index/marker_scan.py`), where
+  source markers are written without brackets. ULL now dogfoods itself: its own
+  `MarkerVerifier` finds all 12 of this contract's implementable markers in the
+  ported tree.
+- **No forbidden runtime.** No asyncio / threading / signal handlers / event
+  hooks anywhere in the port; the sandbox owns all process discipline. The
+  `SandboxedEnvironment` import is deferred to call time so ULL stays
+  3.9-importable even though `adc_harness.sandbox` itself requires 3.10+
+  (`slots=True`) — a pre-existing, repo-wide harness condition, not touched here.
+
+**Dart-test decision:** SKIP-WITHOUT-A-BUILT-BINARY. The Dart fixture ships as
+source only; the live Dart RPC round-trip test skips unless BOTH `msgpack` and a
+`dart` binary are available, so a clean checkout stays green (the fix for PR#8's
+8 failing Dart tests). Graceful degradation to `()` is verified unconditionally
+with a stubbed sandbox.
+
+**Wiring (contract "How the harness uses it"):** landed as an **additive CLI**,
+not an in-process registration. The harness dispatches every worker tool as a
+subprocess argv through `SandboxedEnvironment.run`; there is no in-process
+Python-callable tool registry to plug `LibraryVerifier.verify` into. The
+additive change (zero core/runtime files touched) is a new
+`src/adc_harness/library_loader/__main__.py` so the worker can invoke ULL via
+the existing `run_bash` tool:
+`python -m adc_harness.library_loader verify <lib> <contract>` (JSON on stdout).
+Default harness behavior is unchanged when the command is never invoked;
+`tests/test_worker.py` + `tests/test_runtime.py` stay green (45 passed, matching
+baseline).
+
+**Test evidence:** `pytest tests/library_loader/ -q` → **34 passed, 1 skipped**
+in a clean env (no `msgpack`, no `dart`); the 1 skip is the live Dart RPC test.
+With `msgpack` + `dart` available the live Dart path runs and passes. All 12
+declared `ADC-IMPLEMENTS` markers present and self-verified by ULL. Harness
+worker+runtime tests unchanged at 45 passed.
