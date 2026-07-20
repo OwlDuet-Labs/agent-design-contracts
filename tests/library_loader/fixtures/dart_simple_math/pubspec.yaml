@@ -1,0 +1,5 @@
+name: dart_simple_math
+description: Minimal Dart fixture for ULL RPC-bridge tests (source only, not built)
+version: 1.0.0
+environment:
+  sdk: '>=3.0.0 <4.0.0'

@@ -20,7 +20,12 @@ gemini = ["google-generativeai>=0.5.0"]
 openai = ["openai>=1.0.0"]
 anthropic = ["anthropic>=0.8.0"]
 mcp = ["mcp[cli]>=1.0.0"]
-all = ["google-generativeai>=0.5.0", "openai>=1.0.0", "anthropic>=0.8.0", "mcp[cli]>=1.0.0"]
+# ULL (adc-library-loader-003) RPC bridge. Kept an optional extra so the core
+# stays lean; without it, HAS_RPC is False and RPC-only languages (Node, Dart)
+# report no introspected symbols (compliance degrades, observably logged) —
+# they do NOT crash the import. See src/adc_harness/library_loader/bridges/.
+rpc = ["msgpack>=1.0.0"]
+all = ["google-generativeai>=0.5.0", "openai>=1.0.0", "anthropic>=0.8.0", "mcp[cli]>=1.0.0", "msgpack>=1.0.0"]
 
 [project.scripts]
 # This creates the `adc` command that runs the main function
